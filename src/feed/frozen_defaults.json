@@ -1,0 +1,106 @@
+{
+  "version": "0.1.0",
+  "status": "frozen",
+  "default_generator": "perturbed_bp",
+  "preset": "feed",
+  "workers": 1,
+  "free_energy": {
+    "recombination_passes": 2,
+    "recombination_within_class": false,
+    "recombination_parents": 36,
+    "margin_gate": 7.5,
+    "valley_cutoff": 10.0,
+    "valley_expand_window": 4.2,
+    "valley_collect_window": 6.5,
+    "valley_max_expansions": 96,
+    "valley_max_states": 4096,
+    "beta": 1.0,
+    "valley_min": false,
+    "lone_class_energy_limit": 36.0,
+    "valley_max_seeds": 16,
+    "adaptive_valleys": true,
+    "adaptive_gap": 5.3
+  },
+  "generators": {
+    "perturbed_bp": {
+      "perturbed": {
+        "first_iterations": 25,
+        "restart_iterations": 15,
+        "llr_decay": 1.0
+      }
+    },
+    "relay_bp": {
+      "relay": {
+        "trajectories": 1,
+        "seed": 0,
+        "gamma0": 0.125,
+        "gamma_interval": [
+          -0.24,
+          0.66
+        ],
+        "pre_iter": 80,
+        "set_max_iter": 60,
+        "num_sets": 300,
+        "stop_nconv": 5,
+        "fallback": "osd1",
+        "alpha": 0.9,
+        "backend": "native",
+        "competitive_nconv": 10,
+        "posterior_osd": 0,
+        "ordering": "final",
+        "carry_posterior": true
+      }
+    },
+    "hybrid": {
+      "relay": {
+        "trajectories": 1,
+        "seed": 0,
+        "gamma0": 0.125,
+        "gamma_interval": [
+          -0.24,
+          0.66
+        ],
+        "pre_iter": 10,
+        "set_max_iter": 10,
+        "num_sets": 3,
+        "stop_nconv": 4,
+        "fallback": "osd1",
+        "alpha": 0.9,
+        "backend": "native",
+        "competitive_nconv": null,
+        "posterior_osd": 4,
+        "ordering": "sum",
+        "carry_posterior": true
+      }
+    }
+  },
+  "fixed_settings": {
+    "perturbed_bp": {
+      "votes": 8,
+      "max_runs": 32,
+      "unanimous_stop": 6,
+      "require_repeated_minimum": true,
+      "initial_scaling": 0.85,
+      "restart_scaling_and_weight_noise": [
+        [
+          0.7,
+          0.1
+        ],
+        [
+          0.8,
+          0.1
+        ],
+        [
+          0.8,
+          0.2
+        ]
+      ],
+      "restart_seed": 20000
+    },
+    "osd2": {
+      "pair_columns": 60,
+      "shortlist": 12,
+      "degeneracy_score": false
+    }
+  }
+}
