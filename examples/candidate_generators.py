@@ -6,9 +6,8 @@ from feed import FEEDDecoder
 from feed.codes import BIVARIATE_BICYCLE_CODES
 
 problem = BIVARIATE_BICYCLE_CODES["[[72,12,6]]"].code_capacity_problem(0.08)
-rng = np.random.default_rng(821)
-for _ in range(10):
-    error = problem.sample_error(rng)
+# A sampled error whose syndrome gives candidates in several logical classes for every generator.
+error = problem.sample_error(np.random.default_rng(13))
 syndrome = problem.syndrome_of(error)
 
 for name in ("perturbed_bp", "relay_bp", "hybrid"):

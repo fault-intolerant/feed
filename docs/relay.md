@@ -2,7 +2,7 @@
 
 Choose `generator="relay_bp"` for raw solutions or `generator="hybrid"` for raw solutions plus OSD projections. Both accept `relay=RelayBPConfig(...)`. The hybrid requires a positive `posterior_osd` budget. Passing a positive budget to `relay_bp` also gives the hybrid.
 
-The estimator needs a pool of configurations with the same syndrome. A call to the optional upstream adapter retains only the best solution returned by each independent trajectory. The native generator retains all converged legs before ranking. It uses the unmodified channel priors again when FEED computes energies.
+The estimator needs a pool of configurations with the same syndrome. A call to the optional upstream adapter retains only the best solution returned by each independent trajectory. The native generator retains all converged legs before ranking. FEED computes energies from the unmodified channel priors.
 
 ## One trajectory
 
@@ -65,7 +65,7 @@ from feed import FEEDDecoder
 decoder = FEEDDecoder.from_dem(dem, generator="hybrid")
 ```
 
-The `Hybrid` generator uses `RelayBPConfig.reliability()` by default. This opt-in hybrid runs four legs of up to ten iterations each. A converged leg contributes a raw word. A failed leg contributes an ordering for one OSD search. The OSD ordering defaults to the signed LLR sum **only in this preset**. The ordinary Relay-BP and projected presets keep their original settings. The default generator remains perturbed BP.
+The `Hybrid` generator uses `RelayBPConfig.reliability()` by default. This preset runs four legs of up to ten iterations each. A converged leg contributes a raw word. A failed leg contributes an ordering for one OSD search. The OSD ordering defaults to the signed LLR sum **only in this preset**. The ordinary Relay-BP and projected presets keep their original settings. The default generator remains perturbed BP.
 
 The optional `ordering` setting controls which vector is sent to OSD. All statistics restart on every leg. They start at the first posterior update, excluding the initial channel prior. Smaller signed values sort first.
 

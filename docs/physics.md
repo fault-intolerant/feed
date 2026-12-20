@@ -55,20 +55,20 @@ The defaults are those of the paper's appendix "Implementation of perturbed BP-F
 
 | Symbol | Setting | Default |
 |---|---|---|
-| R, most BP-OSD runs | `PerturbedBPConfig.max_runs` | 32 |
+| R, maximum number of runs | `PerturbedBPConfig.max_runs` | 32 |
 | M, cheapest OSD candidates kept per run | `PerturbedBPConfig.shortlist` | 12 |
 | v, votes that stop the runs | `PerturbedBPConfig.votes` | 8 |
 | Δ, energy lead that skips recombination and entropy | `FreeEnergyConfig.margin_gate` (0: off) | 7.5 |
-| E_cut, energy above the cheapest candidate up to which classes are compared | `FreeEnergyConfig.valley_cutoff` (None: off) | 10 |
+| E_cut, classes whose saddle-point energy lies within it of the lowest are compared | `FreeEnergyConfig.valley_cutoff` (None: off) | 10 |
 | Energy window of V_ℓ | `FreeEnergyConfig.valley_collect_window` | 6.5 |
-| Without recombination | `FreeEnergyConfig.recombination_passes=0` | 2 |
+| Recombination passes | `FreeEnergyConfig.recombination_passes` (0: off) | 2 |
 | For the [[72,12,6]] code: converged runs join the candidates instead of returning, and v = 2 if the first run converges | `FEEDDecoder(..., votes_after_convergence=2)` | off |
 
 Pass them as `FEEDDecoder(problem, perturbed=PerturbedBPConfig(...), free_energy=FreeEnergyConfig(...))`. The runs stop once v of them agree with the cheapest candidate so far on its class. The default preset also stops after six runs if all six agree and the lowest energy has occurred at least twice. Energies are compared after the greedy descent.
 
 ## Energies and search budgets
 
-For a mechanism of probability p the weight is log((1−p)/p), its energy in units of T_eff. The standalone energy helper uses floating-point weights. Native sums use weights rounded to multiples of 2⁻²⁰. FEED searches by flipping the DEM stabilizers of the problem, by default those of weight two to four. The reported saddle point is the lowest configuration found in its class. It need not be the lowest of the whole class.
+For a mechanism of probability p the weight is log((1−p)/p), its energy in units of T_eff. The standalone energy helper uses floating-point weights. Native sums use weights rounded to multiples of 2⁻²⁰. FEED searches by flipping the DEM stabilizers of the problem, by default those of weight two to four. After equivalent mechanisms are merged there are none of weight two, so FEED uses those of weight three and four, as in the paper. The reported saddle point is the lowest configuration found in its class. It need not be the lowest of the whole class.
 
 For each class, the local entropy S_ℓ is the log of the sum of exp(−β(ℰ(e)−E_ℓ)/T_eff) over the visited, deduplicated states in the final collection window. The reported local free energy is E_ℓ/T_eff − S_ℓ/β. At β = 1 this is F_ℓ/T_eff = E_ℓ/T_eff − S_ℓ, −log of the truncated partition sum. This correction is distinct from the full Gibbs entropy. Repeated candidates carry no extra statistical weight.
 
@@ -76,4 +76,4 @@ In units of T_eff, the default class margin gate is 7.5 and the class cutoff is 
 
 ## Interpreting the result
 
-The decoder may settle on a single candidate or via the margin gate. `DecodeResult.candidates` lists OSD candidates after the greedy descent. For the words before it, use `PerturbedBP(problem, keep_raw_candidates=True)`. When no local sum is computed, `local_free_energy` is None. A direct perturbed BP return has `estimate=None`. A converged Relay-BP leg always supplies a candidate to the estimator. More than 64 observables use fingerprints inside the kernel, while public logical classes are recomputed from the actual observables. The search deduplicates supports using 64-bit hashes. Of weight four, the default `coverage="paired"` finds only the DEM stabilizers that split into two pairs of mechanisms sharing a check. For the Z-sector problems of the [[72,12,6]], [[144,12,12]] and [[288,12,18]] memories over 6, 12 and 18 rounds, `coverage="complete"` finds the same numbers of weight three (2160, 8640, 25920) and weight four (9900, 40104, 120816), so nothing is missed there. Use "complete" for other codes.
+The decoder may settle on a single candidate or via the margin gate. `DecodeResult.candidates` lists the candidates after the greedy descent. For the words before it, use `PerturbedBP(problem, keep_raw_candidates=True)`. When no local sum is computed, `local_free_energy` is None. A direct perturbed BP return has `estimate=None`. A converged Relay-BP leg always supplies a candidate to the estimator. More than 64 observables use fingerprints inside the kernel, while public logical classes are recomputed from the actual observables. The search deduplicates supports using 64-bit hashes. Of weight four, the default `coverage="paired"` finds only the DEM stabilizers that split into two pairs of mechanisms sharing a check, and with several observables it can miss some of weight three. For the Z-sector problems of the [[72,12,6]], [[144,12,12]] and [[288,12,18]] memories over 6, 12 and 18 rounds, `coverage="complete"` finds the same numbers of weight three (2160, 8640, 25920) and weight four (9900, 40104, 120816), so nothing is missed there. Use "complete" for other codes.
