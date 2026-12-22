@@ -96,7 +96,7 @@ A direct BP return has `estimate=None`. An energy-only decision can have an esti
 
 If you use FEED, please cite
 
-M. He, Y. Gu and C. Xu, *FEED: free energy estimator for decoding qLDPC codes under circuit-level noise*, arXiv:XXXX.XXXXX (2026).
+M. He, Y. Gu and C. Xu, *FEED: free energy estimator for decoding qLDPC codes under circuit-level noise*, [arXiv:2612.35012](https://arxiv.org/abs/2612.35012) (2026).
 
 The data and scripts behind the paper's figures and tables are on Zenodo: https://doi.org/10.5281/zenodo.25441305.
 
