@@ -131,3 +131,31 @@ def test_numpy_backend_rejects_unknown_instructions():
     text = "SQRT_X 0\nX_ERROR(0.1) 0\nM 0\nDETECTOR rec[-1]"
     with pytest.raises(ValueError, match="needs stim"):
         DecodingProblem.from_stim_circuit_text(text, backend="numpy")
+
+
+@pytest.mark.parametrize("prior", [5e-324, 1e-310])
+def test_priors_without_a_finite_weight_are_rejected(prior):
+    checks = np.array([[1, 1, 0], [0, 1, 1]], np.uint8)
+    observables = np.array([[1, 0, 0]], np.uint8)
+    with pytest.raises(ValueError, match="priors below"):
+        DecodingProblem.from_matrices(checks, observables, np.array([0.1, prior, 0.1]))
+
+
+def test_index_lists_become_ascending():
+    from dataclasses import replace
+
+    from scipy.sparse import csr_array
+
+    checks = np.array([[1, 1, 0], [0, 0, 1]], np.uint8)
+    problem = DecodingProblem.from_matrices(
+        checks, np.array([[1, 1, 0]], np.uint8), np.full(3, 0.1)
+    )
+    ones = np.ones(2, np.uint8)
+    unsorted = csr_array((ones, np.array([1, 0]), np.array([0, 2])), shape=(1, 3))
+    assert not unsorted.has_canonical_format
+    changed = replace(problem, dem_stabilizers=unsorted)
+    assert changed.dem_stabilizers.indices.tolist() == [0, 1]
+    assert unsorted.indices.tolist() == [1, 0]
+    repeated = csr_array((ones, np.array([1, 1]), np.array([0, 2])), shape=(1, 3))
+    with pytest.raises(ValueError, match="0 or 1"):
+        replace(problem, dem_stabilizers=repeated)

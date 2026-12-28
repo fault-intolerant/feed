@@ -154,28 +154,6 @@ def as_scipy(matrix: MatrixLike) -> MatrixLike:
     return matrix
 
 
-def has_odd_product(columns: BinaryCSC, rows: BinaryCSR) -> bool:
-    """Whether `columns @ rows.T` has an odd entry."""
-    if columns.nnz == 0 or rows.nnz == 0:
-        return False
-    masks = _column_bitmasks(columns, (columns.shape[0] + 63) // 64)
-    row_of_entry = np.repeat(np.arange(rows.shape[0], dtype=np.intp), np.diff(rows.indptr))
-    sums = np.zeros((rows.shape[0], masks.shape[1]), dtype=np.uint64)
-    np.bitwise_xor.at(sums, row_of_entry, masks[rows.indices])
-    return bool(sums.any())
-
-
-def _column_bitmasks(matrix: BinaryCSC, num_words: int) -> np.ndarray:
-    """The rows of every column as a bitmask."""
-    masks = np.zeros((matrix.shape[1], num_words), dtype=np.uint64)
-    column_of_entry = np.repeat(np.arange(matrix.shape[1], dtype=np.intp), np.diff(matrix.indptr))
-    bits = matrix.indices
-    np.bitwise_xor.at(
-        masks, (column_of_entry, bits >> 6), np.uint64(1) << (bits & 63).astype(np.uint64)
-    )
-    return masks
-
-
 def _compress(
     major: np.ndarray, minor: np.ndarray, num_major: int, num_minor: int
 ) -> tuple[IntArray, IntArray]:

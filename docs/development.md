@@ -1,24 +1,33 @@
 # Developing FEED
 
-## Local checks
+You need a C++20 compiler (gcc or clang) and, in the folder of the repository:
 
 ```sh
-python -m pip install -e ".[test]"
+python -m pip install -e ".[test]"     # again after every change in cpp/
 python -m pytest
 python examples/candidate_generators.py
 python -m pip wheel --no-deps . -w dist
 ```
 
-Rebuild after native changes. The core is C++20 with pybind11. Retain `-ffp-contract=off` when comparing serial min-sum results with ldpc. Decoder instances own scratch buffers. Create one per calling thread and instantiate after forking. The perturbed BP generator supports internal workers. Relay-BP uses one worker.
+## Rules of the native code
 
-For a new candidate generator, implement the `CandidateGenerator` protocol, produce a `CandidatePool` with sorted unique indices per support, and pass the generator object to `FEEDDecoder(problem, generator=...)`, or its pool to `FreeEnergyEstimator.estimate` with the target syndrome. The public dense input accepts external generators too. Compare on fixed syndromes and report convergence failures, fallback rate, distinct configuration and class counts, logical failures and decoding time separately. The shortcut for direct BP convergence is specific to perturbed BP. A custom generator can request it by setting `direct_bp` in its pool.
+- **Results must not depend on the machine.** Keep `-ffp-contract=off`, since fused operations round differently. On x86-64 Linux the BP kernel is compiled for several instruction sets (`target_clones`), which must all give the same results.
+- **Results must not depend on the schedule.** The runs of a shot are used in the order of their numbers, whatever the order in which they end. This makes a result independent of the batch, the lanes and the threads.
+- **Compare corrections bit by bit only between builds with the same C++ standard library.** The heaps of libc++ (macOS) and libstdc++ (Linux) return states of equal energy in different orders. This matters only in rare ties.
+- **Settings and tables go into `Ensemble::Shared`**, which all threads read. The state of a shot stays out of it. Settings that follow from the problem come from `EnsembleConfig.resolved(problem)`, on the CPU and on the GPU.
+- **A decoder owns scratch memory.** Create one per calling thread, and after a fork (which the GPU decoder does not support).
 
-## Where to look
+## A generator of your own
 
-- [FEED physics](physics.md) explains the search and its approximations. [Relay-BP diagnostics](relay.md) covers convergence, projection and fallback.
-- `tests/test_feed.py` checks entropy, syndrome preservation and consistency between the fused and diagnostic paths. `test_generator_selectors.py` checks all three selectors, explicit projections and custom generators.
-- `tests/test_bp*.py` compares native BP with ldpc and a Python reference. The OSD and DEM stabilizer tests include exhaustive checks on small problems. The reliability tests isolate changes to column ordering.
+Implement the `CandidateGenerator` protocol: return a `CandidatePool` with sorted unique indices per support, and pass the object to `FEEDDecoder(problem, generator=...)`. Or give its pool to `FreeEnergyEstimator.estimate` with the syndrome.
 
-## Frozen defaults
+## Tests
 
-The [parameter snapshot](../src/feed/frozen_defaults.json) ships in the distribution. Constructor defaults are checked against it by `tests/test_frozen_defaults.py`. To try other settings, pass them explicitly and leave the snapshot unchanged.
+| File in `tests/` | What it checks |
+|---|---|
+| `test_defaults.py` | The default settings. Leave them unchanged and pass others explicitly |
+| `test_feed.py`, `test_recombination.py`, `test_valley_coset.py` | The estimator: entropy, syndromes, and its steps against exhaustive search |
+| `test_ensemble.py`, `test_lane_bp_rows.py`, `test_batch.py` | BP and the stopping rule against plain implementations, and that batches and threads change nothing |
+| `test_osd*.py`, `test_truncated_elimination.py` | OSD against exhaustive search and plain elimination |
+| `test_dem_stabilizers.py`, `test_generator_selectors.py` | DEM stabilizers; the three generators by name, and custom ones |
+| `gpu/` | The [GPU decoder](gpu.md#tests) against the native code. Run it after changes to `cpp/` too |

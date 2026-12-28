@@ -21,10 +21,6 @@ from feed.sparse import as_scipy
 if TYPE_CHECKING:
     import stim
 
-# Observables that the kernels' labels represent exactly; with more, their labels are 64-bit
-# fingerprints of the observables (any number of observables is supported).
-MAX_OBSERVABLES = 64
-
 # (detectors flipped, observables flipped)
 Mechanism = tuple[frozenset[int], frozenset[int]]
 
@@ -48,6 +44,15 @@ class DecodingProblem:
     dem_stabilizers: csr_array
 
     def __post_init__(self) -> None:
+        # the kernels read the index lists as they are and need them ascending, without repeats
+        for name in ("checks", "observables", "dem_stabilizers"):
+            matrix = getattr(self, name)
+            if not matrix.has_canonical_format:
+                matrix = matrix.copy()
+                matrix.sum_duplicates()
+                if matrix.nnz and not np.all(matrix.data == 1):
+                    raise ValueError("matrix entries must be 0 or 1")
+                object.__setattr__(self, name, matrix)
         num_columns = self.num_mechanisms
         if self.observables.shape[1] != num_columns or self.dem_stabilizers.shape[1] != num_columns:
             raise ValueError("all matrices must have one column per mechanism")
@@ -55,6 +60,11 @@ class DecodingProblem:
             raise ValueError("there must be one prior per mechanism")
         if not np.all((self.priors > 0) & (self.priors <= 0.5)):
             raise ValueError("priors must lie in (0, 1/2]; drop impossible mechanisms")
+        # the kernels take log((1 - p) / p), which must be finite
+        with np.errstate(over="ignore"):
+            finite = np.isfinite((1 - self.priors) / self.priors)
+        if not np.all(finite):
+            raise ValueError("priors below about 5.6e-309 are not supported; drop such mechanisms")
         for name, matrix in (("check", self.checks), ("observable", self.observables)):
             if _has_odd_entry(matrix @ self.dem_stabilizers.T):
                 raise ValueError(f"a DEM stabilizer flips a {name}")

@@ -14,8 +14,6 @@ class SparseLines {
         : offsets_(std::move(offsets)), indices_(std::move(indices)) {}
 
     int size() const { return static_cast<int>(offsets_.size()) - 1; }
-    int num_entries() const { return static_cast<int>(indices_.size()); }
-    int begin_of(int line) const { return offsets_[line]; }
     int length(int line) const { return offsets_[line + 1] - offsets_[line]; }
     std::span<const int> operator[](int line) const {
         return {indices_.data() + offsets_[line], static_cast<size_t>(length(line))};

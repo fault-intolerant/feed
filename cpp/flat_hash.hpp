@@ -7,21 +7,22 @@
 
 namespace feed {
 
-// The estimator deduplicates words by these 64-bit hashes; equal hashes count as equal words.
+// Words are deduplicated by these 64-bit hashes; equal hashes count as equal words.
 
+/// A fixed pseudo-random number per column (the finalizer of the generator splitmix64).
+inline uint64_t column_hash(int column) {
+    uint64_t x = (static_cast<uint64_t>(column) + 1) * UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31);
+}
+
+/// The exclusive or of the hashes of the columns. The hash of a sum of two words is therefore the
+/// exclusive or of their hashes, and whether two words collide depends only on their difference:
+/// a difference whose hash is zero (one in 2^64) would be missed in every shot of a problem.
 inline uint64_t support_hash(std::span<const int> supp) {
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (int col : supp) {
-        uint32_t x = static_cast<uint32_t>(col);
-        h ^= x & 255u;
-        h *= UINT64_C(1099511628211);
-        h ^= (x >> 8) & 255u;
-        h *= UINT64_C(1099511628211);
-        h ^= (x >> 16) & 255u;
-        h *= UINT64_C(1099511628211);
-        h ^= (x >> 24) & 255u;
-        h *= UINT64_C(1099511628211);
-    }
+    uint64_t h = 0;
+    for (int column : supp) h ^= column_hash(column);
     return h;
 }
 

@@ -1,2 +1,2 @@
 recursive-include cpp *.hpp *.cpp
-include tests/conftest.py
+recursive-include tests *.py *.cpp

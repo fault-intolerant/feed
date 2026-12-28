@@ -10,51 +10,66 @@ namespace feed {
 /// Costs of pivot-space vectors when every column has the same weight: popcounts.
 class UniformPivotCost {
   public:
-    UniformPivotCost(Cost weight, int num_words) : weight_(weight), num_words_(num_words) {}
+    explicit UniformPivotCost(Cost weight) : weight_(weight) {}
 
-    template <typename... Vectors>
-    Cost operator()(Vectors... vectors) const {
-        return weight_ * popcount_xor(num_words_, vectors...);
+    /// The cost of the pivots in word t of a vector, `x`, where those of the center, if one was
+    /// given to tabulate(), count negative.
+    Cost word(int t, Word x) const {
+        const Word negative = t < center_words_ ? x & center_[t] : 0;
+        return weight_ * (std::popcount(x) - 2 * std::popcount(negative));
     }
-    /// The cost of the pivots in word t of a vector, `x`.
-    Cost word(int /*t*/, Word x) const { return weight_ * std::popcount(x); }
+    /// The cost of one pivot.
+    Cost pivot(int /*pivot*/) const { return weight_; }
+    /// See TabulatedPivotCost; the center must stay as it is.
+    void tabulate(int num_words, const Word* center = nullptr) {
+        center_ = center;
+        center_words_ = center != nullptr ? num_words : 0;
+    }
 
   private:
     Cost weight_;
-    int num_words_;
+    const Word* center_ = nullptr;
+    int center_words_ = 0;
 };
 
-/// Costs of pivot-space vectors for arbitrary column weights: one 256-entry table per byte.
+/// Costs of pivot-space vectors for arbitrary column weights. The first words can be tabulated,
+/// one 16-entry table per four pivots (small enough that those of the words in use stay in the
+/// first cache), which pays where vectors have many pivots; in the other words the weights of
+/// the pivots are added one by one.
 class TabulatedPivotCost {
   public:
-    explicit TabulatedPivotCost(int num_words) : num_words_(num_words) {}
+    explicit TabulatedPivotCost(int num_words)
+        : weights_(static_cast<size_t>(num_words) * kWordBits),
+          table_(static_cast<size_t>(num_words) * kTableWord) {}
 
+    /// Set the weights of the pivots; no word is tabulated then.
     void assign(std::span<const Cost> column_weights, std::span<const int> pivots);
+    /// Tabulate the first `num_words` words. With a center, a vector of so many words, its pivots
+    /// count negative in them: the cost of a vector is then what adding it to the center changes.
+    void tabulate(int num_words, const Word* center = nullptr);
 
-    template <typename... Vectors>
-    Cost operator()(Vectors... vectors) const {
-        Cost total = 0;
-        for (int t = 0; t < num_words_; ++t) {
-            Word x = 0;
-            ((x ^= vectors[t]), ...);
-            total += word(t, x);
-        }
-        return total;
-    }
-    /// The cost of the pivots in word t of a vector, `x`.
+    /// The cost of the pivots in word t of a vector, `x`. No branch depends on x in a tabulated
+    /// word.
     Cost word(int t, Word x) const {
         Cost total = 0;
-        while (x != 0) {
-            const int byte = std::countr_zero(x) / 8;
-            const auto value = static_cast<uint8_t>(x >> (8 * byte));
-            total += table_[static_cast<size_t>(8 * t + byte) * 256 + value];
-            x &= ~(Word{0xff} << (8 * byte));
+        if (t < tabulated_) {
+            const Cost* entries = &table_[static_cast<size_t>(t) * kTableWord];
+            for (int nibble = 0; nibble < 16; ++nibble)
+                total += entries[16 * nibble + ((x >> (4 * nibble)) & 15)];
+        } else {
+            for (; x != 0; x &= x - 1) total += weights_[kWordBits * t + std::countr_zero(x)];
         }
         return total;
     }
 
+    /// The cost of one pivot.
+    Cost pivot(int pivot) const { return weights_[pivot]; }
+
   private:
-    int num_words_;
+    static constexpr size_t kTableWord = 16 * 16;  // entries of the 16 tables of a word
+
+    int tabulated_ = 0;          // words
+    std::vector<Cost> weights_;  // of every pivot; zero beyond the last
     std::vector<Cost> table_;
 };
 

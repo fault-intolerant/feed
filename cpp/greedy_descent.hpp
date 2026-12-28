@@ -1,8 +1,7 @@
 #pragma once
+#include <bit>
 #include <cstdint>
-#include <memory>
 #include <span>
-#include <utility>
 #include <vector>
 
 #include "cost_units.hpp"
@@ -10,13 +9,54 @@
 
 namespace feed {
 
-/// Moves and the moves meeting each column (their transpose), built once and shared read-only by
-/// the objects that descend with them (GreedyDescent of the search and of the estimator).
+/// Moves and tables of them, built once and shared read-only by the objects that try moves on
+/// words. Every move lists its columns in ascending order, without repeats.
+///
+/// Few moves meet a word in more than one column, and the partners of its columns give them without
+/// going through all moves that meet the word. Words are bitmaps here, one bit per column.
 struct MoveTables {
-    MoveTables(SparseLines lines, int num_columns)
-        : moves(std::move(lines)), moves_of_column(moves.transposed(num_columns)) {}
+    MoveTables(SparseLines lines, int num_columns);
+
+    /// Calls visit(d, moves) for the columns d of the word that share a move with column c, in
+    /// ascending order, with all moves that contain both, ascending.
+    template <typename Visit>
+    void for_each_partner(int c, const uint64_t* word, const Visit& visit) const {
+        for (int k = partner_offsets[c]; k < later_offsets[c]; ++k)
+            for (uint64_t met = partners[k].columns & word[partners[k].place]; met;
+                 met &= met - 1) {
+                const int d = static_cast<int>(64 * partners[k].place) + std::countr_zero(met);
+                visit(d, moves_with(d, c));
+            }
+        for_each_later_partner(c, word, visit);
+    }
+    /// The same for the columns d > c only.
+    template <typename Visit>
+    void for_each_later_partner(int c, const uint64_t* word, const Visit& visit) const {
+        for (int k = later_offsets[c]; k < partner_offsets[c + 1]; ++k) {
+            const Partners& block = partners[k];
+            for (uint64_t met = block.columns & word[block.place]; met != 0; met &= met - 1) {
+                const uint64_t before = (met & -met) - 1;  // the bits below the lowest one of met
+                visit(static_cast<int>(64 * block.place) + std::popcount(before),
+                      moves_of_pair[block.first_pair + std::popcount(block.columns & before)]);
+            }
+        }
+    }
+    /// All moves that contain both columns, c < d, of which there must be one; ascending.
+    std::span<const int> moves_with(int c, int d) const;
 
     SparseLines moves, moves_of_column;
+    /// The columns that share a move with a given one, as the nonzero words of two bitmaps: first
+    /// that of the columns before it, then, from later_offsets on, that of the columns after it.
+    struct Partners {
+        uint64_t columns;
+        uint32_t place;  // of `columns` in the bitmap
+        int first_pair;  // later columns: line of moves_of_pair for the lowest bit; the others
+                         // follow
+    };
+    std::vector<int> partner_offsets, later_offsets;
+    std::vector<Partners> partners;
+    /// For each pair of columns that share a move the moves that contain both.
+    SparseLines moves_of_pair;
 };
 
 /// Moves e -> e + c by vectors c that change neither the syndrome nor the observables: DEM
@@ -28,84 +68,70 @@ struct MoveTables {
 /// column) or as supports; both forms follow the same trajectory.
 class GreedyDescent {
   public:
-    /// Owns copies of the moves and the weights. With `two_step`, a pair of overlapping moves is
-    /// tried whenever no single move helps.
-    GreedyDescent(SparseLines moves, std::vector<Cost> column_weights, bool two_step);
-
-    /// Refers to the moves, their transpose and the weights, which must outlive this object and
-    /// keep their values.
-    GreedyDescent(const SparseLines& moves, const SparseLines& moves_of_col,
-                  const std::vector<Cost>& weights, int ncol, bool two_step = false);
-
-    GreedyDescent(GreedyDescent&&) = default;
+    /// Refers to the tables and the weights, which must outlive this object and keep their values.
+    GreedyDescent(const MoveTables& tables, const std::vector<Cost>& weights);
 
     /// Lower a word given by one byte (0 or 1) per column.
     void greedy_descent(std::span<uint8_t> word);
 
-    /// Lower a support in place and return its final cost. The support is sorted afterwards if
-    /// any move was applied; it must be sorted and free of repeats.
+    /// Lower a support in place and return its final cost. It must be sorted and free of repeats,
+    /// and stays so.
     Cost descend_support(std::vector<int>& supp);
 
-    /// First-order estimate of log(sum over the class of e) beyond its cheapest member: every move
-    /// meeting e is treated as an independent two-state flip. Dimensionless. Moves are summed in
-    /// ascending order.
-    double degeneracy_bonus(std::span<const uint8_t> word);
-
-    /// The same estimate for a support; moves are summed in the order they are first met.
-    double sparse_degeneracy_bonus(std::span<const int> supp);
-
-    bool empty() const { return moves_->size() == 0; }
+    bool empty() const { return tables_->moves.size() == 0; }
 
   private:
-    struct Owned {
-        SparseLines moves, moves_of_column;
-        std::vector<Cost> weights;
-    };
-    struct Tally {       // of a move during one call; 16 bytes, so that they stay in cache
-        uint32_t epoch;  // of the call; older tallies are void
-        int hits;        // number of its columns in the word
-        Cost active;     // weight of its columns in the word
-    };
     struct Entry {
         Cost gain;
         int move;
     };
+    struct Remembered {  // a support given to descend_support and what it was lowered to
+        uint64_t hash = 0;
+        std::vector<int> given, lowered;
+    };
 
-    void init_tables(int num_columns);
-    uint32_t next_epoch();
-    /// Make flip_floor_ at the first degeneracy score; the descent alone never needs it.
-    void ensure_flip_floor();
-    Cost gain(const uint8_t* word, int move) const;
-    void apply(uint8_t* word, int move) const;
-    /// Single moves until none decreases the cost; applied moves are appended to applied_. Gains
-    /// are updated by the weights of flipped columns and kept in a heap, which picks the same moves
-    /// as rescanning all of them.
-    void descend(uint8_t* word, std::span<const int> support);
-    /// Moves sharing a column with the word, ascending; no other move can have a positive gain.
-    /// They are marked in a bitmap that is read in order, which is cheaper than sorting them.
-    void collect_touching(std::span<const int> support);
-    bool apply_best_pair(uint8_t* word);
+    bool in_word(int column) const { return word_[column >> 6] >> (column & 63) & 1; }
+    void flip(int column) { word_[column >> 6] ^= uint64_t{1} << (column & 63); }
+    /// By how much the move would lower the cost of the current word.
+    Cost gain(int move) const;
+    /// Put the move on the heap if its gain is positive.
+    void push_positive(int move);
+    /// After changes of the word: put all moves on the heap whose gain they made positive or
+    /// larger, given the columns that changed. Such a move meets one that is in the word now.
+    void push_raised(std::span<const int> changed);
+    void apply(int move);
+    /// Make `support` the current word. The last word was left where no single move helps, so only
+    /// moves meeting a column that joins the word can have a positive gain now.
+    void change_word(std::span<const int> support);
+    /// Single moves until none decreases the cost; applied moves are appended to applied_. The heap
+    /// picks the same moves as rescanning all of them: every move with a positive gain has an entry
+    /// with that gain or a larger one.
+    void descend();
+    /// Lower `support` and leave its sorted columns there. Returns whether it changed.
+    bool lower(std::vector<int>& support);
+    /// After moves were applied: replace `support` by the sorted columns of the current word,
+    /// which are in `support` or in an applied move.
+    void update_support(std::vector<int>& support);
     void collect_support(std::span<const uint8_t> word);
-    /// Replace `supp` by the columns set in active_ among it and the applied moves.
-    void update_support(std::vector<int>& supp);
 
-    std::unique_ptr<Owned> owned_;  // when constructed from copies
-    const SparseLines* moves_;
-    const SparseLines* moves_of_column_;
+    const MoveTables* tables_;
     const std::vector<Cost>* weights_;
-    bool two_step_;
+    // for each column the moves that have a positive gain if this is their only column in the word
+    SparseLines lone_moves_;
 
-    // per move: total weight and log1p(exp(-total)), the score of an absent flip (made at the first
-    // degeneracy score)
-    std::vector<Cost> total_;
-    std::vector<double> flip_floor_;
+    // The current word as a bitmap and, between calls, as a list. It is kept from one call to the
+    // next, since successive words share most of their columns.
+    std::vector<uint64_t> word_;
+    std::vector<int> word_support_;
 
-    uint32_t epoch_ = 0;
-    std::vector<Tally> tallies_;
-    std::vector<uint64_t> marks_;  // scratch: bitmap of moves, all zero between calls
-    std::vector<uint8_t> active_;  // scratch: the word of a support, all zero between calls
-    std::vector<Entry> heap_;      // scratch
-    std::vector<int> touching_, applied_, support_, merged_;  // scratch
+    // The supports lowered last, each in the slot of its hash: the searches of one shot give many
+    // of them again.
+    std::vector<Remembered> remembered_;
+
+    std::vector<Entry> heap_;             // scratch
+    std::vector<int> applied_, support_;  // scratch
+    // scratch within one function: columns in update_support, the joining ones in change_word
+    std::vector<int> list_, merged_;
 };
 
 }  // namespace feed

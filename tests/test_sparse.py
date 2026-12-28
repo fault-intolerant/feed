@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.sparse import coo_array, csr_array
 
-from feed.sparse import BinaryCSC, BinaryCSR, as_scipy, has_odd_product
+from feed.sparse import BinaryCSC, BinaryCSR, as_scipy
 
 
 @pytest.fixture
@@ -45,11 +45,3 @@ def test_rejects_other_entries():
         BinaryCSR.from_matrix(np.array([[0, 2]]))
     with pytest.raises(ValueError, match="2D"):
         BinaryCSC.from_matrix(np.zeros(3))
-
-
-def test_has_odd_product(dense, rng):
-    columns = BinaryCSC.from_matrix(dense)
-    rows = BinaryCSR.from_matrix((rng.random((7, 31)) < 0.3).astype(np.uint8))
-    expected = (dense.astype(int) @ rows.toarray().T.astype(int) % 2).any()
-    assert has_odd_product(columns, rows) == expected
-    assert not has_odd_product(columns, BinaryCSR.empty(3, 31))

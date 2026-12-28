@@ -1,7 +1,6 @@
 """Public FEED contract and independent checks of the physics."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,13 +8,13 @@ import stim
 
 from feed import (
     DecodingProblem,
+    EnsembleConfig,
     FEEDDecoder,
     FreeEnergyConfig,
     FreeEnergyEstimator,
-    RelayBP,
-    RelayBPConfig,
     energy,
 )
+from feed.candidate_generators.ensemble import EnsembleGenerator
 
 
 def test_one_class_can_win_by_local_entropy():
@@ -59,6 +58,8 @@ def test_different_syndromes_and_bad_shapes_are_rejected(random_problem):
         estimator.estimate_supports([[1, 1]])
     with pytest.raises(ValueError, match="binary"):
         FEEDDecoder(p).decode(np.full(p.num_checks, 2))
+    with pytest.raises(ValueError, match="syndrome"):
+        FEEDDecoder(p).decode(np.zeros(p.num_checks + 1))
     with pytest.raises(ValueError, match="generator"):
         FEEDDecoder(p, generator="unknown")
 
@@ -82,12 +83,12 @@ def test_stim_dem(generator):
         assert result.logical_class == int(result.observables[0]) + 2 * int(result.observables[1])
 
 
-@pytest.mark.parametrize("preset", ["feed", "fixed"])
-def test_fused_and_separate_paths_match(preset, circuit_problem, rng):
+@pytest.mark.parametrize("adaptive", [True, False])
+def test_fused_and_separate_paths_match(adaptive, circuit_problem, rng):
     p = circuit_problem
-    dec = FEEDDecoder(p, preset=preset)
-    assert dec.config.adaptive_valleys == (preset == "feed")
-    parallel = FEEDDecoder(p, preset=preset, workers=2)
+    config = FreeEnergyConfig(adaptive_valleys=adaptive)
+    dec = FEEDDecoder(p, free_energy=config)
+    parallel = FEEDDecoder(p, free_energy=config, threads=2)
     for _ in range(20):
         s = p.syndrome_of(p.sample_error(rng))
         r = dec.decode_detailed(s)
@@ -95,50 +96,47 @@ def test_fused_and_separate_paths_match(preset, circuit_problem, rng):
             np.testing.assert_array_equal(p.syndrome_of(w), s)
         np.testing.assert_array_equal(r.correction, dec.decode(s))
         np.testing.assert_array_equal(r.correction, parallel.decode(s))
-        if r.candidates.direct_bp:
-            assert r.estimate is None
-        else:
-            assert r.estimate.logical_class == r.logical_class
+        assert r.estimate.logical_class == r.logical_class == p.logical_class(r.correction)
 
 
-def test_relay_supplies_distinct_valid_candidates(capacity_problem):
+@pytest.mark.parametrize("generator", ["perturbed_bp", "relay_bp", "hybrid"])
+def test_candidates_of_competing_classes(generator, capacity_problem):
     p = capacity_problem
-    decoder = FEEDDecoder(p, generator="relay_bp")
+    decoder = FEEDDecoder(p, generator=generator)
     rng = np.random.default_rng(821)
+    competing = 0
     for _ in range(40):
         s = p.syndrome_of(p.sample_error(rng))
         pool = decoder.generator.generate(s)
-        if len(set(p.logical_classes_of_supports(pool.supports))) < 2:
-            continue
-        assert not pool.fallback_used
+        competing += len(set(p.logical_classes_of_supports(pool.supports))) > 1
         assert len({tuple(v) for v in pool.supports}) == len(pool)
         for candidate in pool.dense(p.num_mechanisms):
             np.testing.assert_array_equal(p.syndrome_of(candidate), s)
         result = decoder.estimator.estimate(pool, syndrome=s)
         np.testing.assert_array_equal(result.correction, decoder.decode(s))
-        return
-    pytest.fail("no competing classes in Relay-BP pools")
+    assert competing > 0
 
 
-def test_relay_fallback_is_explicit(capacity_problem, monkeypatch):
-    p = capacity_problem
-    s = p.checks.toarray()[:, 0]
-
-    class Failed:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def decode_detailed(self, syndrome):
-            return SimpleNamespace(success=False, iterations=1)
-
-    for fallback in ("osd1", "raise"):
-        g = RelayBP(p, RelayBPConfig(fallback=fallback, backend="upstream"))
-        monkeypatch.setattr(g, "_solver", Failed)
-        if fallback == "raise":
-            with pytest.raises(RuntimeError, match="converged"):
-                g.generate(s)
-        else:
-            pool = g.generate(s)
-            assert pool.fallback_used
-            assert pool.converged_runs == 0
-            np.testing.assert_array_equal(p.syndrome_of(pool.dense(p.num_mechanisms)[0]), s)
+def test_recombination_classes(circuit_problem):
+    rng = np.random.default_rng(23)
+    p = circuit_problem
+    limits = {
+        k: FreeEnergyEstimator(
+            p,
+            FreeEnergyConfig(margin_gate=0.0, recombination_parents=2, recombination_classes=k),
+        )
+        for k in (None, 0, 1000)
+    }
+    fewer = 0
+    generator = EnsembleGenerator(p, EnsembleConfig(max_runs=6, votes=99, agree_votes=99))
+    for _ in range(40):
+        pool = generator.generate(p.syndrome_of(p.sample_error(rng))).supports
+        a = limits[None].estimate_supports(pool)
+        b = limits[1000].estimate_supports(pool)  # more classes than there are: no limit
+        np.testing.assert_array_equal(a.correction, b.correction)
+        assert a.recombination_children == b.recombination_children
+        c = limits[0].estimate_supports(pool)
+        fewer += c.recombination_children < a.recombination_children
+    assert fewer > 0
+    with pytest.raises(ValueError, match="recombination_classes"):
+        FreeEnergyConfig(recombination_classes=-1)

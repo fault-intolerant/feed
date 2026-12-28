@@ -1,6 +1,8 @@
 #include "free_energy.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -12,16 +14,13 @@
 namespace feed {
 namespace {
 
-std::vector<Cost> column_weights(const std::vector<double>& priors) {
-    std::vector<Cost> weights;
-    weights.reserve(priors.size());
-    for (double p : priors) weights.push_back(to_cost(std::log((1 - p) / p)));
-    return weights;
-}
+// Bitmaps over the nodes of the recombination get one of these numbers of words, for each of which
+// split() is compiled, or as many as they need if that is more. The results do not depend on it.
+constexpr std::array<size_t, 10> kRowWords{1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 
-// sorted support of a ^ b
-void symmetric_difference(std::span<const int> a, std::span<const int> b, std::vector<int>& out) {
-    out.clear();
+// appends the sorted support of a ^ b
+void append_symmetric_difference(std::span<const int> a, std::span<const int> b,
+                                 std::vector<int>& out) {
     size_t i = 0, j = 0;
     while (i < a.size() && j < b.size()) {
         if (a[i] < b[j]) {
@@ -49,22 +48,24 @@ FreeEnergyEstimator::FreeEnergyEstimator(const Problem& problem, const FreeEnerg
     : columns_(problem.columns),
       move_tables_(std::move(moves)),
       moves_(move_tables_->moves),
-      moves_of_column_(move_tables_->moves_of_column),
-      weights_(column_weights(problem.priors)),
+      weights_(problem.column_weights()),
       column_labels_(problem.column_labels()),
       num_rows_(problem.num_rows),
       settings_(settings),
-      descent_(moves_, moves_of_column_, weights_, problem.num_columns()),
+      descent_(*move_tables_, weights_),
       seen_pool_(8192),
       seen_raw_child_(32768),
       used_parent_(2048),
       seen_class_(2048),
+      paired_(2048),
       class_index_(2048),
-      det_head_(problem.num_rows, -1),
-      in_current_(problem.num_columns(), 0),
-      touch_gen_(problem.moves.size(), 0) {
+      node_of_column_(weights_.size()),
+      last_block_(problem.num_rows, -1),
+      word_((weights_.size() + 63) / 64, 0) {
     if (settings.recombination_passes < 0)
         throw std::invalid_argument("recombination_passes must be non-negative");
+    if (settings.recombination_classes < 0)
+        throw std::invalid_argument("recombination_classes must be non-negative");
     arena_.reserve(16384);
     if (settings_.adaptive_valleys &&
         (settings_.valley_max_expansions != 96 || settings_.valley_max_states != 4096 ||
@@ -72,6 +73,62 @@ FreeEnergyEstimator::FreeEnergyEstimator(const Problem& problem, const FreeEnerg
         throw std::invalid_argument(
             "adaptive valleys require valley_min off, 96 expansions, 4096 states and beta=1");
     pool_.reserve(512);
+    move_hash_.reserve(moves_.size());
+    std::vector<Cost> total;  // weight of each move
+    for (int move = 0; move < moves_.size(); ++move) {
+        move_hash_.push_back(support_hash(moves_[move]));
+        total.push_back(0);
+        for (int column : moves_[move]) total[move] += weights_[column];
+    }
+    const Cost least = -to_cost(settings.valley_collect_window);
+    lone_offsets_.push_back(0);
+    for (size_t column = 0; column < weights_.size(); ++column) {
+        Cost best = std::numeric_limits<Cost>::min();
+        for (int move : move_tables_->moves_of_column[static_cast<int>(column)]) {
+            const Cost gain = 2 * weights_[column] - total[move];
+            if (gain >= least) lone_moves_.push_back({move, gain});
+            best = std::max(best, gain);
+        }
+        lone_best_.push_back(best);
+        lone_offsets_.push_back(static_cast<int>(lone_moves_.size()));
+    }
+}
+
+void FreeEnergyEstimator::collect_touching(std::span<const int> support, Cost least) {
+    touching_.clear();
+    uint64_t* word = word_.data();
+    for (int column : support) word[column >> 6] |= uint64_t{1} << (column & 63);
+    const auto in_word = [&](int column) { return word[column >> 6] >> (column & 63) & 1; };
+    for (int first : support) {
+        const auto begin = static_cast<std::ptrdiff_t>(touching_.size());
+        const int lone_begin = lone_offsets_[first];
+        const int lone_end = lone_best_[first] < least ? lone_begin : lone_offsets_[first + 1];
+        for (int k = lone_begin; k < lone_end; ++k) {
+            const MoveGain& lone = lone_moves_[k];
+            if (lone.gain < least) continue;
+            uint64_t met = 0;
+            for (int column : moves_[lone.move]) met += in_word(column);
+            if (met == 1) touching_.push_back(lone);
+        }
+        const size_t with_lone = touching_.size();
+        move_tables_->for_each_later_partner(
+            first, word, [&](int second, std::span<const int> moves) {
+                for (int move : moves) {
+                    Cost gain = 0;
+                    bool earlier = false;  // met before, with other columns
+                    for (int column : moves_[move]) {
+                        const bool in = in_word(column);
+                        gain += in ? weights_[column] : -weights_[column];
+                        earlier |= in && column < second && column != first;
+                    }
+                    if (!earlier && gain >= least) touching_.push_back({move, gain});
+                }
+            });
+        if (touching_.size() > with_lone)
+            std::sort(touching_.begin() + begin, touching_.end(),
+                      [](const MoveGain& a, const MoveGain& b) { return a.move < b.move; });
+    }
+    for (int column : support) word[column >> 6] = 0;
 }
 
 Label FreeEnergyEstimator::logical_class(std::span<const int> support) const {
@@ -80,39 +137,12 @@ Label FreeEnergyEstimator::logical_class(std::span<const int> support) const {
     return label;
 }
 
-FreeEnergyEstimator::Entry FreeEnergyEstimator::push_entry(std::span<const int> support, Cost cost,
-                                                           int slot) {
+FreeEnergyEstimator::Entry FreeEnergyEstimator::push_entry(std::span<const int> support,
+                                                           uint64_t hash, Cost cost, int slot) {
     const auto offset = static_cast<uint32_t>(arena_.size());
     arena_.insert(arena_.end(), support.begin(), support.end());
-    return {offset,
-            static_cast<uint32_t>(support.size()),
-            slot,
-            cost,
-            logical_class(support),
-            support_hash(support)};
-}
-
-void FreeEnergyEstimator::clear() {
-    next_slot_ = 0;
-    arena_.clear();
-    pool_.clear();
-    seen_pool_.clear();
-}
-
-void FreeEnergyEstimator::add_run(std::span<const DescendedCandidate> shortlist) {
-    for (const DescendedCandidate& word : shortlist) {
-        const int slot = next_slot_++;
-        const uint64_t hash = support_hash(word.support);
-        uint32_t existing = 0;
-        if (seen_pool_.insert(hash, static_cast<uint32_t>(pool_.size()), &existing)) {
-            const auto offset = static_cast<uint32_t>(arena_.size());
-            arena_.insert(arena_.end(), word.support.begin(), word.support.end());
-            pool_.push_back({offset, static_cast<uint32_t>(word.support.size()), slot, word.cost,
-                             word.label, hash});
-        } else if (slot < pool_[existing].slot) {
-            pool_[existing].slot = slot;
-        }
-    }
+    return {offset, static_cast<uint32_t>(support.size()), slot, cost, logical_class(support),
+            hash};
 }
 
 FreeEnergyEstimator::Decision FreeEnergyEstimator::settle(std::span<const int> support,
@@ -120,11 +150,24 @@ FreeEnergyEstimator::Decision FreeEnergyEstimator::settle(std::span<const int> s
     return {{support.begin(), support.end()}, score, explored};
 }
 
-FreeEnergyEstimator::Decision FreeEnergyEstimator::estimate(FreeEnergyReport* report) {
-    if (pool_.empty()) throw std::logic_error("the estimator has no candidates");
+FreeEnergyEstimator::Decision FreeEnergyEstimator::estimate(
+    std::span<const DescendedCandidate> words, FreeEnergyReport* report) {
+    if (words.empty()) throw std::invalid_argument("the estimator needs at least one candidate");
+    arena_.clear();
+    pool_.clear();
+    seen_pool_.clear();
+    for (size_t slot = 0; slot < words.size(); ++slot) {
+        const DescendedCandidate& word = words[slot];
+        const uint64_t hash = support_hash(word.support);
+        if (!seen_pool_.insert(hash, static_cast<uint32_t>(pool_.size()))) continue;
+        const auto offset = static_cast<uint32_t>(arena_.size());
+        arena_.insert(arena_.end(), word.support.begin(), word.support.end());
+        pool_.push_back({offset, static_cast<uint32_t>(word.support.size()), static_cast<int>(slot),
+                         word.cost, word.label, hash});
+    }
     if (report) {
         *report = FreeEnergyReport{};
-        report->candidates = next_slot_;
+        report->candidates = static_cast<int>(words.size());
         report->pool_size = static_cast<int>(pool_.size());
     }
     if (pool_.size() == 1) return settle(support_of(pool_[0]), -from_cost(pool_[0].cost), false);
@@ -152,10 +195,7 @@ FreeEnergyEstimator::Decision FreeEnergyEstimator::estimate(FreeEnergyReport* re
     if (settings_.recombination_passes > 0) {
         const size_t before = pool_.size();
         recombine();
-        if (report) {
-            report->recombination_ran = true;
-            report->children = static_cast<int>(pool_.size() - before);
-        }
+        if (report) report->children = static_cast<int>(pool_.size() - before);
     }
     auto [support, score] = valleys(report);
     return {std::move(support), score, true};
@@ -169,7 +209,6 @@ Cost FreeEnergyEstimator::greedy_descent(std::vector<int>& support, Label& label
 
 FreeEnergyEstimator::Decision FreeEnergyEstimator::estimate_supports(
     std::span<const std::vector<int>> supports, FreeEnergyReport* report) {
-    if (supports.empty()) throw std::invalid_argument("the estimator needs at least one candidate");
     const int num_columns = static_cast<int>(column_labels_.size());
     words_.resize(supports.size());
     for (size_t k = 0; k < supports.size(); ++k) {
@@ -193,16 +232,246 @@ FreeEnergyEstimator::Decision FreeEnergyEstimator::estimate_supports(
         word.support.assign(support.begin(), support.end());
         word.cost = greedy_descent(word.support, word.label);
     }
-    clear();
-    add_run(words_);
-    return estimate(report);
+    return estimate(words_, report);
+}
+
+// The nodes are the columns that some parent has, ascending. Words are bitmaps over them here, and
+// two nodes are neighbors if their columns share a detector.
+void FreeEnergyEstimator::index_parents() {
+    for (const Entry& e : parents_)
+        for (int column : support_of(e)) word_[column >> 6] |= uint64_t{1} << (column & 63);
+    nodes_.clear();
+    for (size_t k = 0; k < word_.size(); ++k) {
+        for (uint64_t rest = word_[k]; rest != 0; rest &= rest - 1) {
+            const int column = static_cast<int>(64 * k) + std::countr_zero(rest);
+            node_of_column_[column] = static_cast<int>(nodes_.size());
+            nodes_.push_back({column, weights_[column]});
+        }
+        word_[k] = 0;
+    }
+    node_words_ = (nodes_.size() + 63) / 64;
+    for (size_t words : kRowWords)
+        if (node_words_ <= words) {
+            node_words_ = words;
+            break;
+        }
+    parent_nodes_.assign(parents_.size() * node_words_, 0);
+    for (size_t a = 0; a < parents_.size(); ++a)
+        for (int column : support_of(parents_[a])) {
+            const int node = node_of_column_[column];
+            parent_nodes_[a * node_words_ + (node >> 6)] |= uint64_t{1} << (node & 63);
+        }
+
+    if (node_words_ <= kRowWords.back())
+        index_rows();
+    else
+        index_words();
+}
+
+void FreeEnergyEstimator::index_rows() {
+    // the nodes of each detector as a bitmap; the row of a node is the union over its detectors
+    first_block_ += num_blocks_;
+    num_blocks_ = 0;
+    detector_rows_.clear();
+    for (size_t node = 0; node < nodes_.size(); ++node) {
+        for (int det : columns_[nodes_[node].column]) {
+            if (last_block_[det] < first_block_) {
+                detector_rows_.resize(detector_rows_.size() + node_words_, 0);
+                last_block_[det] = first_block_ + num_blocks_++;
+            }
+            detector_rows_[(last_block_[det] - first_block_) * node_words_ + (node >> 6)] |=
+                uint64_t{1} << (node & 63);
+        }
+    }
+    rows_.assign(nodes_.size() * node_words_, 0);
+    for (size_t node = 0; node < nodes_.size(); ++node) {
+        uint64_t* row = &rows_[node * node_words_];
+        for (int det : columns_[nodes_[node].column]) {
+            const uint64_t* nodes =
+                &detector_rows_[(last_block_[det] - first_block_) * node_words_];
+            for (size_t k = 0; k < node_words_; ++k) row[k] |= nodes[k];
+        }
+    }
+}
+
+void FreeEnergyEstimator::index_words() {
+    // the nodes of each detector, as a chain of the nonzero words of a bitmap
+    first_block_ += num_blocks_;
+    num_blocks_ = 0;
+    blocks_.clear();
+    for (size_t node = 0; node < nodes_.size(); ++node) {
+        const size_t place = node >> 6;
+        for (int det : columns_[nodes_[node].column]) {
+            int64_t last = std::max(last_block_[det] - first_block_, int64_t{-1});
+            if (last < 0 || blocks_[last].nodes.place != place) {
+                blocks_.push_back({{0, place}, last});
+                last = num_blocks_++;
+                last_block_[det] = first_block_ + last;
+            }
+            blocks_[last].nodes.bits |= uint64_t{1} << (node & 63);
+        }
+    }
+    neighbor_offsets_.assign(1, 0);
+    neighbors_.clear();
+    rest_.assign(node_words_, 0);
+    for (const auto& [column, weight] : nodes_) {
+        places_.clear();
+        for (int det : columns_[column]) {
+            for (int64_t k = last_block_[det] - first_block_; k >= 0; k = blocks_[k].next) {
+                const auto& [bits, place] = blocks_[k].nodes;
+                if (rest_[place] == 0) places_.push_back(place);
+                rest_[place] |= bits;
+            }
+        }
+        for (size_t place : places_) neighbors_.push_back({std::exchange(rest_[place], 0), place});
+        neighbor_offsets_.push_back(static_cast<int>(neighbors_.size()));
+    }
+}
+
+// Both functions move the nodes of one fragment from `rest` to `fragment`, starting from the given
+// nodes of word `first`, and return how many of the `left` nodes remain. This one adds up whole
+// rows, level by level.
+template <size_t W>
+size_t FreeEnergyEstimator::join_rows(size_t first, uint64_t nodes, size_t left, uint64_t* rest,
+                                      uint64_t* fragment) const {
+    std::array<uint64_t, W> open{}, reached{};  // the last level; the neighbors of all before
+    open[first] = nodes;
+    for (uint64_t joined = nodes; joined != 0;) {
+        for (size_t k = 0; k < W; ++k) {
+            rest[k] ^= open[k];
+            fragment[k] |= open[k];
+            left -= std::popcount(open[k]);
+        }
+        if (left == 0) break;
+        for (size_t k = 0; k < W; ++k)
+            for (uint64_t level = open[k]; level != 0; level &= level - 1) {
+                const uint64_t* row = &rows_[(64 * k + std::countr_zero(level)) * W];
+                for (size_t j = 0; j < W; ++j) reached[j] |= row[j];
+            }
+        joined = 0;
+        for (size_t k = 0; k < W; ++k) joined |= open[k] = reached[k] & rest[k];
+    }
+    return left;
+}
+
+// This one looks only at nonzero words, whose places in the fragment are then in places_.
+size_t FreeEnergyEstimator::join_words(size_t first, uint64_t nodes, size_t left, uint64_t* rest,
+                                       uint64_t* fragment) {
+    places_.clear();
+    open_.clear();
+    const auto join = [&](uint64_t joined, size_t place) {
+        if (fragment[place] == 0) places_.push_back(place);
+        rest[place] ^= joined;
+        fragment[place] |= joined;
+        left -= std::popcount(joined);
+        open_.push_back({joined, place});
+    };
+    join(nodes, first);
+    while (!open_.empty() && left > 0) {
+        const auto [level, k] = open_.back();
+        open_.pop_back();
+        for (uint64_t bits = level; bits != 0; bits &= bits - 1) {
+            const size_t node = 64 * k + std::countr_zero(bits);
+            for (int j = neighbor_offsets_[node]; j < neighbor_offsets_[node + 1]; ++j) {
+                const auto& [neighbors, place] = neighbors_[j];
+                if (const uint64_t joined = neighbors & rest[place]; joined != 0)
+                    join(joined, place);
+            }
+        }
+    }
+    return left;
+}
+
+// The difference of parents a and b splits into fragments, connected sets of the nodes that only
+// one of them has. Fills changed_ with the columns of the fragments that lower the cost of a if
+// they take the side of b. W: the number of words of a bitmap over the nodes, 0 for any.
+template <size_t W>
+FreeEnergyEstimator::Split FreeEnergyEstimator::split(size_t a, size_t b) {
+    const size_t words = W ? W : node_words_;
+    std::array<uint64_t, 2 * W> local{};
+    if (!W) {
+        bitmaps_.assign(2 * words, 0);
+        places_.clear();
+    }
+    uint64_t* rest = W ? local.data() : bitmaps_.data();  // the nodes in no fragment yet
+    uint64_t* fragment = rest + words;
+    const uint64_t *nodes_a = &parent_nodes_[a * words], *nodes_b = &parent_nodes_[b * words];
+    size_t left = 0;
+    for (size_t k = 0; k < words; ++k) left += std::popcount(rest[k] = nodes_a[k] ^ nodes_b[k]);
+    const size_t all = left;
+    changed_.clear();
+    Split result{0, false};
+    for (size_t first = 0; left > 0; ++first) {
+        while (rest[first] != 0) {
+            // the fragment of the lowest node left; stops as soon as no node is left
+            const size_t before = left;
+            const uint64_t lowest = rest[first] & -rest[first];
+            if constexpr (W != 0) {
+                std::fill(fragment, fragment + words, 0);
+                left = join_rows<W>(first, lowest, left, rest, fragment);
+            } else {
+                for (size_t k : places_) fragment[k] = 0;
+                left = join_words(first, lowest, left, rest, fragment);
+            }
+            if (left == 0 && before == all) return result;
+            const auto for_each_node = [&](const auto& visit) {
+                const auto visit_word = [&](size_t k) {
+                    for (uint64_t nodes = fragment[k]; nodes != 0; nodes &= nodes - 1)
+                        visit(k, std::countr_zero(nodes));
+                };
+                if constexpr (W != 0)
+                    for (size_t k = first; k < words; ++k) visit_word(k);
+                else
+                    for (size_t k : places_) visit_word(k);
+            };
+            Cost gain = 0;  // by taking the side of b
+            for_each_node([&](size_t k, int bit) {
+                const Cost sign = -static_cast<Cost>(nodes_b[k] >> bit & 1);
+                gain += (nodes_[64 * k + bit].weight ^ sign) - sign;  // negated if b has it
+            });
+            if (gain <= 0) continue;
+            for_each_node([&](size_t k, int bit) {
+                const int column = nodes_[64 * k + bit].column;
+                result.hash ^= column_hash(column);
+                changed_.push_back(column);
+            });
+        }
+    }
+    result.mixed = !changed_.empty() && changed_.size() < all;
+    return result;
+}
+
+FreeEnergyEstimator::Split FreeEnergyEstimator::split_pair(size_t a, size_t b) {
+    switch (node_words_) {
+        case 1:
+            return split<1>(a, b);
+        case 2:
+            return split<2>(a, b);
+        case 3:
+            return split<3>(a, b);
+        case 4:
+            return split<4>(a, b);
+        case 6:
+            return split<6>(a, b);
+        case 8:
+            return split<8>(a, b);
+        case 12:
+            return split<12>(a, b);
+        case 16:
+            return split<16>(a, b);
+        case 24:
+            return split<24>(a, b);
+        case 32:
+            return split<32>(a, b);
+        default:
+            return split<0>(a, b);
+    }
 }
 
 // Recombination: the difference of two parents splits into fragments connected
 // through shared detectors; the child takes the cheaper side of every fragment. Children that mix
 // both parents are lowered by the greedy descent and pooled.
 void FreeEnergyEstimator::recombine() {
-    const bool within_class = settings_.recombination_within_class;
     const auto max_parents = static_cast<size_t>(std::max(2, settings_.recombination_parents));
 
     seen_raw_child_.clear();
@@ -218,112 +487,44 @@ void FreeEnergyEstimator::recombine() {
             used_parent_.insert(pool_[i].hash);
             seen_class_.insert(pool_[i].label);
         }
-        for (const Entry& e : pool_)
+        const size_t most = parents_.size() + settings_.recombination_classes;
+        for (const Entry& e : pool_) {
+            if (parents_.size() >= most) break;
             if (seen_class_.insert(e.label) && used_parent_.insert(e.hash)) parents_.push_back(e);
+        }
 
+        // Parents that were already paired with each other in the last pass: their children are
+        // known, if the pair comes in the same order as then, so that a tie between fragments is
+        // broken as before. Two parents that the order of the pool does not tell apart may have
+        // changed places, and are combined again.
+        known_parent_.clear();
+        for (const Entry& e : parents_) {
+            uint32_t last = 0;
+            known_parent_.push_back(pass > 0 && paired_.find(e.hash, &last));
+        }
+        paired_.clear();
+        for (const Entry& e : parents_) paired_.insert(e.hash);
+
+        index_parents();
         children_.clear();
         const size_t num_parents = parents_.size();
         for (size_t a = 0; a < num_parents; ++a) {
-            for (size_t b = 0; b < num_parents; ++b) {
-                if (a == b) continue;
-                if (!within_class && b < a) continue;
+            for (size_t b = a + 1; b < num_parents; ++b) {
+                if (known_parent_[a] && known_parent_[b] && parents_[a] < parents_[b]) continue;
                 const Entry u = parents_[a], v = parents_[b];
-                const auto su = support_of(u), sv = support_of(v);
-                diff_cols_.clear();
-                diff_side_.clear();
-                child_support_.clear();  // starts with the common columns
+                const Split difference = split_pair(a, b);
+                if (!difference.mixed) continue;  // the child would be one of the parents
+                if (!seen_raw_child_.insert(u.hash ^ difference.hash)) continue;
 
-                size_t iu = 0, iv = 0;
-                while (iu < su.size() && iv < sv.size()) {
-                    if (su[iu] < sv[iv]) {
-                        diff_cols_.push_back(su[iu++]);
-                        diff_side_.push_back(0);
-                    } else if (sv[iv] < su[iu]) {
-                        diff_cols_.push_back(sv[iv++]);
-                        diff_side_.push_back(1);
-                    } else {
-                        child_support_.push_back(su[iu]);
-                        ++iu;
-                        ++iv;
-                    }
-                }
-                while (iu < su.size()) {
-                    diff_cols_.push_back(su[iu++]);
-                    diff_side_.push_back(0);
-                }
-                while (iv < sv.size()) {
-                    diff_cols_.push_back(sv[iv++]);
-                    diff_side_.push_back(1);
-                }
-                const int num_diff = static_cast<int>(diff_cols_.size());
-                if (num_diff == 0) continue;
-
-                // detector -> differing columns, as linked lists
-                next_edge_.clear();
-                edge_node_.clear();
-                touched_dets_.clear();
-                for (int id = 0; id < num_diff; ++id) {
-                    for (int det : columns_[diff_cols_[id]]) {
-                        if (det_head_[det] == -1) touched_dets_.push_back(det);
-                        next_edge_.push_back(det_head_[det]);
-                        edge_node_.push_back(id);
-                        det_head_[det] = static_cast<int>(next_edge_.size() - 1);
-                    }
-                }
-
-                visited_.assign(num_diff, 0);
-                int num_fragments = 0;
-                bool took_u = false, took_v = false;
-                for (int start = 0; start < num_diff; ++start) {
-                    if (visited_[start]) continue;
-                    ++num_fragments;
-                    queue_.clear();
-                    queue_.push_back(start);
-                    visited_[start] = 1;
-                    Cost cost_u = 0, cost_v = 0;
-                    Label label_change = 0;
-                    for (size_t q = 0; q < queue_.size(); ++q) {
-                        const int node = queue_[q], column = diff_cols_[node];
-                        if (diff_side_[node] == 0)
-                            cost_u += weights_[column];
-                        else
-                            cost_v += weights_[column];
-                        label_change ^= column_labels_[column];
-                        for (int det : columns_[column]) {
-                            int edge = det_head_[det];
-                            if (edge < 0) continue;
-                            det_head_[det] = -2;
-                            for (; edge >= 0; edge = next_edge_[edge]) {
-                                const int other = edge_node_[edge];
-                                if (!visited_[other]) {
-                                    visited_[other] = 1;
-                                    queue_.push_back(other);
-                                }
-                            }
-                        }
-                    }
-                    if (cost_v < cost_u && (!within_class || label_change == 0)) {
-                        took_v = true;
-                        for (int node : queue_)
-                            if (diff_side_[node] == 1) child_support_.push_back(diff_cols_[node]);
-                    } else {
-                        took_u = true;
-                        for (int node : queue_)
-                            if (diff_side_[node] == 0) child_support_.push_back(diff_cols_[node]);
-                    }
-                }
-                for (int det : touched_dets_) det_head_[det] = -1;
-                if (!took_u || !took_v || num_fragments < 2) continue;
-
-                std::sort(child_support_.begin(), child_support_.end());
-                if (!seen_raw_child_.insert(support_hash(child_support_))) continue;
-
+                std::sort(changed_.begin(), changed_.end());
+                child_support_.clear();
+                append_symmetric_difference(support_of(u), changed_, child_support_);
                 const Cost child_cost = descent_.descend_support(child_support_);
                 const uint64_t child_hash = support_hash(child_support_);
-                const int slot = within_class ? u.slot : std::min(u.slot, v.slot);
+                const int slot = std::min(u.slot, v.slot);
                 if (seen_pool_.insert(child_hash,
                                       static_cast<uint32_t>(pool_.size() + children_.size())))
-                    children_.push_back(push_entry(child_support_, child_cost, slot));
+                    children_.push_back(push_entry(child_support_, child_hash, child_cost, slot));
             }
         }
         if (children_.empty()) break;
@@ -401,17 +602,17 @@ std::pair<std::vector<int>, double> FreeEnergyEstimator::valleys(FreeEnergyRepor
         auto& costs = f.costs;
         auto& heap = f.heap;
 
-        const auto add_state = [&](std::span<const int> support, Cost cost, bool push) {
-            if (!visited.insert(support_hash(support))) return;
+        const auto add_state = [&](std::span<const int> support, uint64_t hash, Cost cost) {
+            if (!visited.insert(hash)) return;
             costs.push_back(cost);
             if (cost < class_min) {
                 class_min = cost;
                 class_best.assign(support.begin(), support.end());
             }
-            if (push && cost <= class_min + expand_window) {
+            if (cost <= class_min + expand_window) {
                 const auto offset = static_cast<uint32_t>(arena.size());
                 arena.insert(arena.end(), support.begin(), support.end());
-                heap.push_back({cost, offset, static_cast<uint32_t>(support.size())});
+                heap.push_back({cost, hash, offset, static_cast<uint32_t>(support.size()), -1});
                 std::push_heap(heap.begin(), heap.end(), std::greater<HeapNode>{});
             }
         };
@@ -425,7 +626,8 @@ std::pair<std::vector<int>, double> FreeEnergyEstimator::valleys(FreeEnergyRepor
             class_min = group.seed_min;
             const auto first = support_of(pool_[seeds[0]]);
             class_best.assign(first.begin(), first.end());
-            for (uint32_t seed : seeds) add_state(support_of(pool_[seed]), pool_[seed].cost, true);
+            for (uint32_t seed : seeds)
+                add_state(support_of(pool_[seed]), pool_[seed].hash, pool_[seed].cost);
         }
         const int before = expanded;
         while (!heap.empty() && expanded < max_expansions && visited.size() < max_states) {
@@ -435,43 +637,39 @@ std::pair<std::vector<int>, double> FreeEnergyEstimator::valleys(FreeEnergyRepor
             if (node.cost > class_min + expand_window) continue;
             ++expanded;
 
-            current_support_.assign(arena.data() + node.offset,
-                                    arena.data() + node.offset + node.len);
-
-            if (++current_touch_gen_ == 0) {
-                std::fill(touch_gen_.begin(), touch_gen_.end(), 0);
-                current_touch_gen_ = 1;
+            const std::span<const int> stored{arena.data() + node.offset, node.len};
+            current_support_.clear();
+            uint32_t offset = node.offset;  // of the word in the arena
+            if (node.move < 0) {
+                current_support_.assign(stored.begin(), stored.end());
+            } else {
+                append_symmetric_difference(stored, moves_[node.move], current_support_);
+                offset = static_cast<uint32_t>(arena.size());
+                arena.insert(arena.end(), current_support_.begin(), current_support_.end());
             }
-            touching_.clear();
-            for (int column : current_support_) {
-                in_current_[column] = 1;
-                for (int move : moves_of_column_[column]) {
-                    if (touch_gen_[move] != current_touch_gen_) {
-                        touch_gen_[move] = current_touch_gen_;
-                        touching_.push_back(move);
-                    }
-                }
-            }
+            const auto len = static_cast<uint32_t>(current_support_.size());
 
             const Cost max_cost = class_min + collect_window;
-            for (int move : touching_) {
-                Cost delta = 0;
-                const auto move_columns = moves_[move];
-                for (int column : move_columns)
-                    delta += in_current_[column] ? -weights_[column] : weights_[column];
-                const Cost next_cost = node.cost + delta;
-                if (next_cost > max_cost) continue;
-
-                symmetric_difference(current_support_, move_columns, next_support_);
+            // node.cost is at least class_min, so no move is asked for that lone_moves_ lacks
+            collect_touching(current_support_, node.cost - max_cost);
+            for (const auto [move, gain] : touching_) {
+                const Cost next_cost = node.cost - gain;
                 if (next_cost < class_min) {
-                    descended_support_ = next_support_;
+                    descended_support_.clear();
+                    append_symmetric_difference(current_support_, moves_[move], descended_support_);
                     const Cost descended = descent_.descend_support(descended_support_);
-                    add_state(descended_support_, descended, true);
+                    add_state(descended_support_, support_hash(descended_support_), descended);
                 }
-                if (visited.size() < max_states)
-                    add_state(next_support_, next_cost, visited.size() < max_states);
+                // The class minimum is now at most next_cost, since the descent raises no cost and
+                // no visited state is below the minimum.
+                if (visited.size() >= max_states) continue;
+                const uint64_t hash = node.hash ^ move_hash_[move];
+                if (!visited.insert(hash)) continue;
+                costs.push_back(next_cost);
+                if (next_cost > class_min + expand_window) continue;
+                heap.push_back({next_cost, hash, offset, len, move});
+                std::push_heap(heap.begin(), heap.end(), std::greater<HeapNode>{});
             }
-            for (int column : current_support_) in_current_[column] = 0;
         }
 
         double z = 0;
@@ -498,7 +696,6 @@ std::pair<std::vector<int>, double> FreeEnergyEstimator::valleys(FreeEnergyRepor
             entry.expansions = expanded;
             entry.log_z = free_energy ? std::log(z) : std::numeric_limits<double>::quiet_NaN();
             entry.score = f.score;
-            entry.earliest_slot = group.earliest_slot;
         }
     };
 

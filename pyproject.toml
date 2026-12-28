@@ -4,17 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feed-qec"
-version = "0.1.0"
+version = "0.2.0"
 description = "FEED, the free energy estimator for decoding, for quantum error correction"
-readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+dynamic = ["readme"]  # setup.py: README.md with links that work on PyPI
 authors = [{ name = "Mingxin He" }, { name = "Chao Xu" }]
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "scipy>=1.11"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Physics",
@@ -22,25 +24,37 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/fault-intolerant/feed"
+Paper = "https://arxiv.org/abs/2612.35012"
 
 [project.optional-dependencies]
 stim = ["stim>=1.13"]
-relay = ["relay-bp==0.2.2"]
-test = ["pytest>=8", "stim>=1.13", "ldpc==2.4.1", "relay-bp==0.2.2"]
+gpu = ["cupy-cuda12x[ctk]>=14"]  # with the parts of CUDA that CuPy uses
+test = ["pytest>=8", "stim>=1.13"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["feed", "feed.*"]
 
 [tool.setuptools.package-data]
-feed = ["py.typed", "*.pyi", "frozen_defaults.json"]
+feed = ["py.typed", "*.pyi"]
+"feed.gpu" = ["kernels/*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
 
+[tool.cibuildwheel]  # .github/workflows/wheels.yml
+build = "cp31?-*"
+skip = ["*-musllinux*", "*_i686"]
+test-extras = ["test"]
+test-command = "python -m pytest {project}/tests"
+[tool.cibuildwheel.macos.environment]
+MACOSX_DEPLOYMENT_TARGET = "11.0"
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+[tool.ruff.format]
+exclude = ["src/feed/gpu/*", "tests/gpu/*"]  # wide tables, lines of up to 120 characters
 [tool.ruff.lint]
 select = ["E4","E7","E9","F","I","B","UP"]

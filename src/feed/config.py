@@ -1,52 +1,11 @@
-"""Settings of BP, OSD and FEED."""
+"""Settings of OSD and FEED."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 
-import numpy as np
-
 from feed import _core
-from feed._typing import FloatArray, IntArray
-
-
-@dataclass(frozen=True)
-class BPRunSettings:
-    """One run of serial normalized min-sum BP.
-
-    Attributes:
-        scaling: factor applied to the check-to-column messages.
-        max_iterations: iteration limit.
-        seed: seed of the random column order; None updates the columns in their natural order.
-        weight_noise: every weight log((1 - p) / p) is multiplied by exp(weight_noise * z) with z
-            standard normal. Perturbed weights are only seen by BP, never by the OSD scores.
-    """
-
-    scaling: float
-    max_iterations: int
-    seed: int | None = None
-    weight_noise: float = 0.0
-
-    def __post_init__(self) -> None:
-        if self.max_iterations < 1:
-            raise ValueError("max_iterations must be at least 1")
-        if self.weight_noise and self.seed is None:
-            raise ValueError("weight_noise requires a seed")
-
-    def schedule(self, num_columns: int) -> IntArray:
-        """Return the serial BP column order, using the configured seed for restarts."""
-        if self.seed is None:
-            return np.arange(num_columns, dtype=np.int32)
-        return np.random.default_rng(self.seed).permutation(num_columns).astype(np.int32)
-
-    def perturbed(self, priors: FloatArray) -> FloatArray:
-        """Convert the perturbed channel weights back to error probabilities."""
-        if not self.weight_noise or self.seed is None:
-            return priors
-        z = np.random.default_rng(self.seed + 1).standard_normal(len(priors))
-        weights = np.log((1 - priors) / priors)
-        return np.asarray(1 / (1 + np.exp(weights * np.exp(self.weight_noise * z))))
 
 
 @dataclass(frozen=True)
@@ -55,29 +14,26 @@ class SearchSettings:
 
     Attributes:
         pair_columns: order 2 covers pairs among this many of the likeliest free columns; None means
-            all of them. Orders 0 and 1 always cover every free column.
-        shortlist: number of cheapest candidates that are lowered by the greedy descent and scored.
-        degeneracy_score: add the estimated weight of equivalent errors to the score.
-        two_step_moves: also descend by pairs of overlapping DEM stabilizers (twice the
-            time, no significant gain measured).
+            all of them.
+        single_columns: order 1 covers this many of the likeliest free columns, and at least the
+            paired ones; None means all of them. Order 0 is the word without free columns.
+        shortlist: number of cheapest candidates that are lowered by the greedy descent.
         keep_raw_supports: diagnostics only; also record every shortlisted word before
             the greedy descent. Changes no result.
     """
 
     pair_columns: int | None = None
     shortlist: int = 12
-    degeneracy_score: bool = True
-    two_step_moves: bool = False
     keep_raw_supports: bool = False
+    single_columns: int | None = None
 
     def to_core(self) -> _core.SearchSettings:
         """Convert these settings to their native representation."""
         return _core.SearchSettings(
             pair_columns=-1 if self.pair_columns is None else self.pair_columns,
             shortlist=self.shortlist,
-            degeneracy_score=self.degeneracy_score,
-            two_step_moves=self.two_step_moves,
             keep_raw_supports=self.keep_raw_supports,
+            single_columns=-1 if self.single_columns is None else self.single_columns,
         )
 
 
@@ -99,10 +55,13 @@ class FreeEnergyConfig:
     limit which configurations are expanded and summed relative to the saddle-point
     energy of each class.
     valley_min ranks by minimum energy alone.
+
+    Recombination pairs the recombination_parents cheapest words and the
+    cheapest word of every other class. recombination_classes limits the number
+    of these other classes (None: no limit).
     """
 
     recombination_passes: int = 2
-    recombination_within_class: bool = False
     recombination_parents: int = 36
     margin_gate: float = 7.5
     valley_cutoff: float | None = 10.0
@@ -116,6 +75,7 @@ class FreeEnergyConfig:
     valley_max_seeds: int = 16
     adaptive_valleys: bool = True
     adaptive_gap: float = 5.3
+    recombination_classes: int | None = 36
 
     def __post_init__(self) -> None:
         if not self.adaptive_gap >= 0:
@@ -133,6 +93,8 @@ class FreeEnergyConfig:
             raise ValueError("recombination_passes must be non-negative")
         if self.recombination_parents < 2:
             raise ValueError("recombination_parents must be at least 2")
+        if self.recombination_classes is not None and self.recombination_classes < 0:
+            raise ValueError("recombination_classes must be nonnegative or None")
         if self.valley_max_expansions < 0:
             raise ValueError("valley_max_expansions must be non-negative")
         if self.valley_max_states < 1:
@@ -160,7 +122,6 @@ class FreeEnergyConfig:
         """Convert these settings to their native representation."""
         return _core.FreeEnergySettings(
             recombination_passes=self.recombination_passes,
-            recombination_within_class=self.recombination_within_class,
             recombination_parents=self.recombination_parents,
             margin_gate=self.margin_gate,
             valley_cutoff=math.inf if self.valley_cutoff is None else self.valley_cutoff,
@@ -176,27 +137,5 @@ class FreeEnergyConfig:
             valley_max_seeds=self.valley_max_seeds,
             adaptive_valleys=self.adaptive_valleys,
             adaptive_gap=self.adaptive_gap,
+            recombination_classes=self.recombination_classes,
         )
-
-
-FIRST_ITERATIONS = 25
-RESTART_ITERATIONS = 15
-FIRST_RUN = BPRunSettings(scaling=0.85, max_iterations=FIRST_ITERATIONS)
-# (scaling, iterations, weight noise), cycled through by the restarts
-RESTART_VARIANTS = (
-    (0.7, RESTART_ITERATIONS, 0.1),
-    (0.8, RESTART_ITERATIONS, 0.1),
-    (0.8, RESTART_ITERATIONS, 0.2),
-)
-RESTART_SEED = 20000
-
-
-def restart_runs(max_runs: int) -> tuple[BPRunSettings, ...]:
-    """A plain first run followed by short, randomized and perturbed restarts."""
-    if max_runs < 1:
-        raise ValueError("max_runs must be at least 1")
-    runs = [FIRST_RUN]
-    for k in range(max_runs - 1):
-        scaling, iterations, noise = RESTART_VARIANTS[k % len(RESTART_VARIANTS)]
-        runs.append(BPRunSettings(scaling, iterations, RESTART_SEED + k, noise))
-    return tuple(runs[:max_runs])

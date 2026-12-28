@@ -20,22 +20,21 @@ for name in ("perturbed_bp", "relay_bp", "hybrid"):
         len(labels),
         "classes",
         len(set(labels)),
-        "fallback",
-        result.candidates.fallback_used,
+        "BP runs",
+        result.candidates.runs_used,
         "winner",
         result.logical_class,
     )
     np.testing.assert_array_equal(problem.syndrome_of(result.correction), syndrome)
     np.testing.assert_array_equal(result.correction, decoder.decode(syndrome))
-    if result.estimate:
-        for v in result.estimate.classes:
-            print(
-                "  class",
-                v.logical_class,
-                "E",
-                v.saddle_energy,
-                "S",
-                v.local_entropy,
-                "F",
-                v.local_free_energy,
-            )
+    for v in result.estimate.classes:
+        print(
+            "  class",
+            v.logical_class,
+            "E",
+            v.saddle_energy,
+            "S",
+            v.local_entropy,
+            "F",
+            v.local_free_energy,
+        )

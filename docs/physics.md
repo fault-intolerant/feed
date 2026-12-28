@@ -21,15 +21,13 @@ assert result.logical_class == 1
 np.testing.assert_allclose(result.local_free_energy, 1.3 - np.log(2), atol=1e-6)
 ```
 
-Energies are in units of T_eff (see the paper-to-code map), so each weight is the energy of one fault. Class 0 contributes one visited state of energy 1. Class 1 contributes two of energy 1.3. At β = 1 its local free energy is 1.3 − log 2 ≈ 0.607, below 1. This comparison uses the states found inside the local window. It does not enumerate all configurations with this syndrome.
+The weights are the energies of the faults. Class 0 contributes one state of energy 1, class 1 two states of energy 1.3. The local free energy of class 1 is 1.3 − log 2 ≈ 0.607, below 1, so it wins although class 0 has the cheapest configuration.
 
-To run FEED on an external candidate pool, use `estimate_supports` for lists of zero-based mechanism indices or `estimate` for a dense binary matrix with one configuration per row. `estimate` also accepts a `CandidatePool`. The estimator checks that all inputs share a syndrome. Passing `syndrome=` additionally checks it against your target. Repeated candidates do not add statistical weight.
+To run FEED on candidates of your own, use `estimate_supports` for lists of mechanism indices, or `estimate` for a binary matrix with one configuration per row or a `CandidatePool`. All of them must have the same syndrome, which `syndrome=` checks against yours. Repeated candidates add no weight.
 
 ## Paper-to-code map
 
-Names refer to *FEED: free energy estimator for decoding qLDPC codes under circuit-level noise*.
-
-All energies in the code are in units of the paper's effective temperature T_eff. The weight of mechanism j is w_j = log((1−p_j)/p_j) = 1/T_j, and the code's energy of a configuration is Σ_j w_j e_j = ℰ(e)/T_eff. This is log(P(0)/P(e)) in nats, with 0 the configuration without faults. E_ℓ, F_ℓ, Δ, E_cut and the energy windows are given in the same units: the paper's Δ = 7.5 T_eff is `margin_gate=7.5`. The inverse temperature β is in units of 1/T_eff, so β = 1 means T = T_eff.
+The code measures energies in units of the paper's effective temperature T_eff. The weight of mechanism j is w_j = log((1−p_j)/p_j) = 1/T_j, and the energy of a configuration is Σ_j w_j e_j = ℰ(e)/T_eff. E_ℓ, F_ℓ, Δ, E_cut and the energy windows have the same units, so the paper's Δ = 7.5 T_eff is `margin_gate=7.5`, and β = 1 means T = T_eff.
 
 | Paper concept | Implementation |
 |---|---|
@@ -38,7 +36,7 @@ All energies in the code are in units of the paper's effective temperature T_eff
 | Logical class ℓ = Oe | `problem.logical_class(e)` |
 | Energy ℰ(e)/T_eff | `feed.energy(problem, e)` |
 | DEM stabilizers, the elements of S_DEM = ker D ∩ ker O | `feed.find_dem_stabilizers`, `DecodingProblem.with_dem_stabilizers` and `DecodingProblem.dem_stabilizers`, all of low weight |
-| Generators: perturbed BP, Relay-BP, hybrid | `feed.PerturbedBP`, `feed.RelayBP`, `feed.Hybrid` |
+| Generators: perturbed BP, Relay-BP, hybrid | `feed.EnsembleConfig.perturbed_bp()`, `relay_bp()` and `hybrid()`, settings of one engine in `cpp/ensemble.cpp` |
 | Greedy descent | `FreeEnergyEstimator.greedy_descent` and `cpp/greedy_descent.cpp` |
 | Recombination (section "The FEED algorithm") | `FreeEnergyEstimator::recombine` in `cpp/free_energy.cpp` |
 | FEED on given candidates (algorithm "FEED") | `feed.FreeEnergyEstimator.estimate` |
@@ -51,29 +49,31 @@ A valley in the paper is a local minimum with its surroundings, and a class can 
 
 ## Symbols and settings
 
-The defaults are those of the paper's appendix "Implementation of perturbed BP-FEED". Energies are in units of T_eff.
+The paper's values are those of its appendix "Implementation of perturbed BP-FEED", for version 0.1.0, whose generators work differently.
 
-| Symbol | Setting | Default |
-|---|---|---|
-| R, maximum number of runs | `PerturbedBPConfig.max_runs` | 32 |
-| M, cheapest OSD candidates kept per run | `PerturbedBPConfig.shortlist` | 12 |
-| v, votes that stop the runs | `PerturbedBPConfig.votes` | 8 |
-| Δ, energy lead that skips recombination and entropy | `FreeEnergyConfig.margin_gate` (0: off) | 7.5 |
-| E_cut, classes whose saddle-point energy lies within it of the lowest are compared | `FreeEnergyConfig.valley_cutoff` (None: off) | 10 |
-| Energy window of V_ℓ | `FreeEnergyConfig.valley_collect_window` | 6.5 |
-| Recombination passes | `FreeEnergyConfig.recombination_passes` (0: off) | 2 |
-| For the [[72,12,6]] code: converged runs join the candidates instead of returning, and v = 2 if the first run converges | `FEEDDecoder(..., votes_after_convergence=2)` | off |
+| Symbol | Setting | Paper | Default |
+|---|---|---|---|
+| R, maximum number of runs | `EnsembleConfig.max_runs` | 32 | 256 |
+| M, cheapest OSD candidates kept per search | `EnsembleConfig.shortlist` | 12 | 12 |
+| v, votes that stop the runs | `EnsembleConfig.votes`, with `agree_votes` and `lone_votes` for clear cases | 8 | 8, 5 and 4 |
+| Votes needed after a converged run | `EnsembleConfig.votes_after_convergence`, or the argument of `FEEDDecoder` | 2 for the [[72,12,6]] code. For the others a converged run returns directly | 8 with a light logical error, else 0 |
+| Δ, energy lead that skips recombination and entropy | `FreeEnergyConfig.margin_gate` (0: off) | 7.5 | 7.5 |
+| E_cut, classes whose saddle-point energy lies within it of the lowest are compared | `FreeEnergyConfig.valley_cutoff` (None: off) | 10 | 10 |
+| Energy window of V_ℓ | `FreeEnergyConfig.valley_collect_window` | 6.5 | 6.5 |
+| Recombination passes | `FreeEnergyConfig.recombination_passes` (0: off) | 2 | 2 |
+| Classes that add a parent to the recombination, besides the 36 cheapest candidates | `FreeEnergyConfig.recombination_classes` (None: no limit) | no limit | 36 |
 
-Pass them as `FEEDDecoder(problem, perturbed=PerturbedBPConfig(...), free_energy=FreeEnergyConfig(...))`. The runs stop once v of them agree with the cheapest candidate so far on its class. The default preset also stops after six runs if all six agree and the lowest energy has occurred at least twice. Energies are compared after the greedy descent.
+Pass them as `FEEDDecoder(problem, ensemble=EnsembleConfig(...), free_energy=FreeEnergyConfig(...))`.
 
-## Energies and search budgets
+## The search for the local entropy
 
-For a mechanism of probability p the weight is log((1−p)/p), its energy in units of T_eff. The standalone energy helper uses floating-point weights. Native sums use weights rounded to multiples of 2⁻²⁰. FEED searches by flipping the DEM stabilizers of the problem, by default those of weight two to four. After equivalent mechanisms are merged there are none of weight two, so FEED uses those of weight three and four, as in the paper. The reported saddle point is the lowest configuration found in its class. It need not be the lowest of the whole class.
+FEED moves between configurations by flipping DEM stabilizers of weight three and four, as in the paper. The saddle point is the lowest configuration found in a class, which need not be the lowest that exists. The local entropy is S_ℓ = log Σ_e exp(−β(ℰ(e)−E_ℓ)/T_eff) over the distinct configurations visited within the energy window, and the local free energy is E_ℓ/T_eff − S_ℓ/β.
 
-For each class, the local entropy S_ℓ is the log of the sum of exp(−β(ℰ(e)−E_ℓ)/T_eff) over the visited, deduplicated states in the final collection window. The reported local free energy is E_ℓ/T_eff − S_ℓ/β. At β = 1 this is F_ℓ/T_eff = E_ℓ/T_eff − S_ℓ, −log of the truncated partition sum. This correction is distinct from the full Gibbs entropy. Repeated candidates carry no extra statistical weight.
+The search of a class starts from up to 16 seeds and expands the configurations up to 4.2 above the lowest (in units of T_eff, as all numbers here). It has three budgets: 24 expansions for every class; 96 for classes within 5.3 of the winner; and 192, with 8192 instead of 4096 configurations, for the top two if the leader changed or they are less than 1.5 apart. `adaptive_valleys=False` gives every class 96 expansions.
 
-In units of T_eff, the default class margin gate is 7.5 and the class cutoff is 10. The expansion and collection windows are 4.2 and 6.5. Up to 16 seeds per class are kept. After 24 expansions, classes within 5.3 of the initial winner continue to 96. If the leader changes or the top gap is below 1.5, the top two can go to 192 expansions and 8192 states. A saturated 4096-state search restarts when given a larger state budget. `total_expansions` includes discarded work. Fixed mode uses 96/4096 throughout. Seeds and descents to a new minimum can exceed the state budget.
+## Good to know
 
-## Interpreting the result
-
-The decoder may settle on a single candidate or via the margin gate. `DecodeResult.candidates` lists the candidates after the greedy descent. For the words before it, use `PerturbedBP(problem, keep_raw_candidates=True)`. When no local sum is computed, `local_free_energy` is None. A direct perturbed BP return has `estimate=None`. A converged Relay-BP leg always supplies a candidate to the estimator. More than 64 observables use fingerprints inside the kernel, while public logical classes are recomputed from the actual observables. The search deduplicates supports using 64-bit hashes. Of weight four, the default `coverage="paired"` finds only the DEM stabilizers that split into two pairs of mechanisms sharing a check, and with several observables it can miss some of weight three. For the Z-sector problems of the [[72,12,6]], [[144,12,12]] and [[288,12,18]] memories over 6, 12 and 18 rounds, `coverage="complete"` finds the same numbers of weight three (2160, 8640, 25920) and weight four (9900, 40104, 120816), so nothing is missed there. Use "complete" for other codes.
+- If one candidate is left or the margin gate decides, no local entropy is computed and `local_free_energy` is None.
+- Weights are rounded to multiples of 2⁻²⁰, so that sums do not depend on their order. Only `feed.energy` uses floating-point weights.
+- With more than 64 observables the kernels tell classes apart by fingerprints of 64 bits. The logical classes in the results come from the observables themselves.
+- `with_dem_stabilizers()` finds only the DEM stabilizers of weight four that split into two pairs of mechanisms sharing a check, and with several observables it can miss some of weight three. For the Z sectors of the [[72,12,6]], [[144,12,12]] and [[288,12,18]] codes nothing is missed. Use `coverage="complete"` for other codes.
