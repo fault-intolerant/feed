@@ -68,6 +68,27 @@ hybrid = FEEDDecoder(problem, generator="hybrid")
 
 `perturbed_bp` is the fastest on the CPU. On large codes, `hybrid` can have fewer failures and takes about 30 % more time. [The candidate generators](docs/generators.md) has the numbers, how a shot is decoded, and the settings.
 
+## Use FEED after another decoder
+
+FEED can also take its candidates from a decoder of yours. Give it several errors with the same syndrome, one per row:
+
+```python
+from feed import FreeEnergyEstimator
+
+estimator = FreeEnergyEstimator(problem)
+candidates = [[1, 0, 0], [0, 1, 1]]  # from your decoder, for this syndrome
+result = estimator.estimate(candidates, syndrome=syndrome)
+
+error = result.correction               # the whole error
+flips = problem.observables_of(error)   # which logical observables it flips
+```
+
+- **Run your decoder on `problem.checks` and `problem.priors`,** so that the columns of its errors are those of `problem`.
+- **Give more than one candidate.** FEED chooses among the logical classes of the candidates and of their recombinations. A single candidate keeps its class.
+- **To use `decode` and `decode_batch` with your decoder,** write a class with the attribute `problem` and a method `generate(syndrome)` that returns a `CandidatePool`, and pass an instance of it as `generator=`.
+
+Both ways run on the CPU only.
+
 ## Decode on a GPU
 
 ```sh
