@@ -37,6 +37,21 @@ struct VectorAllocator {
     bool operator==(const VectorAllocator&) const { return true; }
 };
 
+/// The SIMD vectors of 4 and 8 lanes, written out one by one: gcc 14 does not take a vector whose
+/// size depends on a template parameter for a vector.
+template <int kLanes>
+struct LaneVectors;
+template <>
+struct LaneVectors<4> {
+    typedef float Floats __attribute__((vector_size(16)));
+    typedef int32_t Ints __attribute__((vector_size(16)));
+};
+template <>
+struct LaneVectors<8> {
+    typedef float Floats __attribute__((vector_size(32)));
+    typedef int32_t Ints __attribute__((vector_size(32)));
+};
+
 /// Several min-sum BP runs side by side on one matrix, one per lane of a SIMD vector. The lanes may
 /// belong to one syndrome or to several. What a lane computes does not depend on the others.
 ///
@@ -50,8 +65,8 @@ struct VectorAllocator {
 template <int kLanes>
 class LaneBP {
   public:
-    typedef float Floats __attribute__((vector_size(4 * kLanes)));
-    typedef int32_t Ints __attribute__((vector_size(4 * kLanes)));
+    typedef typename LaneVectors<kLanes>::Floats Floats;
+    typedef typename LaneVectors<kLanes>::Ints Ints;
     template <typename Vector>
     using Array = std::vector<Vector, VectorAllocator<Vector>>;
 
