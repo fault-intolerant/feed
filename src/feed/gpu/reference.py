@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import ModuleType
 from typing import Any
 
@@ -26,23 +27,29 @@ class ReferenceOSD:
         settings = SearchSettings(
             pair_columns=pair_columns, single_columns=single_columns, shortlist=shortlist
         )
-        self._search = _core.OsdSearch(problem.to_core(), settings.to_core())
+        self._problem, self._settings = problem, settings.to_core()
+        self._search = _core.OsdSearch(problem.to_core(), self._settings)
         self._size = shortlist + 1
 
     def run(
-        self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray
+        self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray,
+        costs: np.ndarray | None = None
     ) -> OSDBatch:
-        """extra: lanes that have the hard decision of BP, lowered, in place of a search."""
+        """extra: lanes that have the hard decision of BP, lowered, in place of a search. costs: int32 [shots, n], if every
+        shot has its own."""
         a, lanes = self.arrays, len(shot)
+        cost, search = a.cost, self._search
         found: list[list[tuple[int, int, np.ndarray]]] = []
         for s, i, lower in zip(shot, row, extra, strict=True):
+            if costs is not None:
+                cost, search = costs[s].astype(np.int64), self._search_with(costs[s])
             if lower:
-                support = np.flatnonzero(self._search.greedy_descent(unpack_bits(bp.hard[i], a.n)))
+                support = np.flatnonzero(search.greedy_descent(unpack_bits(bp.hard[i], a.n)))
                 label = np.bitwise_xor.reduce(a.label[support], initial=np.uint64(0))
-                found.append([(int(a.cost[support].sum()), int(label), support)])
+                found.append([(int(cost[support].sum()), int(label), support)])
                 continue
             try:
-                shortlist = self._search.search_shortlist(syndromes[s], np.asarray(bp.reliability[i], np.float64))
+                shortlist = search.search_shortlist(syndromes[s], np.asarray(bp.reliability[i], np.float64))
             except ValueError:  # no error has this syndrome
                 shortlist = []
             found.append([(round(w.cost * COST_UNIT), int(w.label), w.support) for w in shortlist])
@@ -62,6 +69,12 @@ class ReferenceOSD:
                 batch.support[i, j, : len(support)] = support
                 batch.hash[i, j] = np.bitwise_xor.reduce(a.key[support], initial=np.uint64(0))
         return batch
+
+
+    def _search_with(self, costs: np.ndarray) -> Any:
+        """With the costs of a shot. Slow, for the few lanes that need it."""
+        priors = 1 / (1 + np.exp(costs / COST_UNIT))
+        return _core.OsdSearch(replace(self._problem, priors=priors).to_core(), self._settings)
 
 
 class ReferenceEstimator:

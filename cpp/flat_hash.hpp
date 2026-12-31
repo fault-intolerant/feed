@@ -9,12 +9,19 @@ namespace feed {
 
 // Words are deduplicated by these 64-bit hashes; equal hashes count as equal words.
 
-/// A fixed pseudo-random number per column (the finalizer of the generator splitmix64).
-inline uint64_t column_hash(int column) {
-    uint64_t x = (static_cast<uint64_t>(column) + 1) * UINT64_C(0x9E3779B97F4A7C15);
+/// The generator splitmix64: the number that follows from the state x. The next state is x plus
+/// kSplitmixStep.
+inline constexpr uint64_t kSplitmixStep = UINT64_C(0x9E3779B97F4A7C15);
+inline uint64_t splitmix64(uint64_t x) {
+    x += kSplitmixStep;
     x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
     x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
     return x ^ (x >> 31);
+}
+
+/// A fixed pseudo-random number per column.
+inline uint64_t column_hash(int column) {
+    return splitmix64(static_cast<uint64_t>(column) * kSplitmixStep);
 }
 
 /// The exclusive or of the hashes of the columns. The hash of a sum of two words is therefore the

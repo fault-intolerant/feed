@@ -49,6 +49,18 @@ OsdSearch::OsdSearch(const Problem& problem, const SearchSettings& settings,
         throw std::invalid_argument("priors above 1/2 are not supported");
 }
 
+void OsdSearch::set_weights(std::span<const float> weights) {
+    for (size_t j = 0; j < weights_.size(); ++j) weights_[j] = to_cost(weights[j]);
+    uniform_weights_ = false;
+    moves_.weights_changed();
+}
+
+void OsdSearch::lower(DescendedCandidate& word) {
+    word.cost = moves_.descend_support(word.support);
+    word.label = 0;
+    for (int column : word.support) word.label ^= column_labels_[column];
+}
+
 Label OsdSearch::label(std::span<const uint8_t> word) const {
     Label result = 0;
     for (int j = 0; j < num_columns_; ++j)
@@ -80,50 +92,164 @@ void OsdSearch::expand(const InformationSet& set, std::span<const int> free_indi
     }
 }
 
+// Blocks of 2, 4 and 8 words as one value each; the compiler splits them into the registers of
+// the instruction set.
+typedef Word Block2 __attribute__((vector_size(2 * sizeof(Word))));
+typedef Word Block4 __attribute__((vector_size(4 * sizeof(Word))));
+typedef Word Block8 __attribute__((vector_size(8 * sizeof(Word))));
+
+// Blocks are passed by reference: by value they would be passed in other ways by the copies of a
+// function for the different instruction sets.
+/// Block i of a bit vector
+template <typename Block>
+__attribute__((always_inline)) inline void load(Block& block, const Word* words, int i) {
+    std::memcpy(&block, words + i * (sizeof(Block) / sizeof(Word)), sizeof(Block));
+}
+/// Replaces every word of a block by the number of its bits.
+template <typename Block>
+__attribute__((always_inline)) inline void count_bits(Block& x) {
+#if __has_builtin(__builtin_elementwise_popcount)
+    x = __builtin_elementwise_popcount(x);
+#else
+    Word words[sizeof(Block) / sizeof(Word)];
+    std::memcpy(words, &x, sizeof(Block));
+    for (Word& word : words) word = __builtin_popcountll(word);
+    std::memcpy(&x, words, sizeof(Block));
+#endif
+}
+
+/// The sum of the words of a block, modulo 2^64.
+template <typename Block>
+__attribute__((always_inline)) inline Cost sum_of_words(const Block& x) {
+    Word words[sizeof(Block) / sizeof(Word)], total = 0;
+    std::memcpy(words, &x, sizeof(Block));
+    for (const Word word : words) total += word;
+    return static_cast<Cost>(total);
+}
+
+// Two bounds on what flipping pivots changes in the cost of the center, where a pivot of the center
+// counts negative. They only count bits, block by block: add() takes the pivots x in block i of a
+// vector into the sums of the vector, and total() is the bound that these sums give.
+
+/// One cost for all pivots of the center and one for all others: good if the weights are alike.
+struct PivotExtremes {
+    const Word* center;
+    Cost cleared, added;  // of a pivot of the center, which is negative, and of another one
+
+    template <typename Block>
+    struct Sums {
+        Block all = {}, cleared = {};
+    };
+    template <typename Block>
+    __attribute__((always_inline)) void add(Sums<Block>& sums, const Block& x, int i) const {
+        Block count;
+        load(count, center, i);
+        count &= x;
+        count_bits(count);
+        sums.cleared += count;
+        count = x;
+        count_bits(count);
+        sums.all += count;
+    }
+    template <typename Block>
+    __attribute__((always_inline)) Cost total(const Sums<Block>& sums) const {
+        const Cost num_cleared = sum_of_words(sums.cleared);
+        return cleared * num_cleared + added * (sum_of_words(sums.all) - num_cleared);
+    }
+};
+
+/// Every pivot at its own cost, in steps of `unit`: whole numbers from kLeast to kMost. Plane j has
+/// bit j of all these numbers (two's complement), a bit per pivot, and starts at
+/// planes[j * stride].
+struct PivotSteps {
+    static constexpr int kPlanes = 5, kLeast = -16, kMost = 15;
+    const Word* planes;
+    int stride;
+    Cost unit;
+
+    template <typename Block>
+    struct Sums {
+        Block steps = {};  // modulo 2^64
+    };
+    template <typename Block>
+    __attribute__((always_inline)) void add(Sums<Block>& sums, const Block& x, int i) const {
+        for (int j = 0; j < kPlanes; ++j) {
+            Block count;
+            load(count, planes + j * stride, i);
+            count &= x;
+            count_bits(count);
+            if (j < kPlanes - 1)
+                sums.steps += count << j;
+            else
+                sums.steps -= count << j;
+        }
+    }
+    template <typename Block>
+    __attribute__((always_inline)) Cost total(const Sums<Block>& sums) const {
+        return unit * sum_of_words(sums.steps);
+    }
+};
+
 /// Of the listed rows of a bit matrix, keep in `list` those with
-///     offsets[row] + 2 * (weight_x * |row & x| + weight_y * |row & y|) <= bound
-/// and return their number. A row has `stride` words; only its first row_blocks[row] blocks, the
-/// first x_blocks blocks of x and the first y_blocks <= x_blocks blocks of y can be nonzero.
-FEED_POPCOUNT_CLONES int keep_near_rows(const Word* rows, int stride, const int* row_blocks,
-                                        const Word* x, int x_blocks, const Word* y, int y_blocks,
-                                        int64_t weight_x, int64_t weight_y, const int64_t* offsets,
-                                        int64_t bound, int* list, int size) {
+///     offsets[row] - 2 * (upper bound for the pivots that the row shares with x) <= limit
+/// and return their number. A row has `stride` words, but only its first row_blocks[row] blocks and
+/// the first x_blocks blocks of x can be nonzero.
+template <typename Bound>
+__attribute__((always_inline)) inline int keep_near_rows(const Word* rows, int stride,
+                                                         const int* row_blocks, const Word* x,
+                                                         int x_blocks, const Bound& bound,
+                                                         const Cost* offsets, Cost limit, int* list,
+                                                         int size) {
     int kept = 0;
     for (int k = 0; k < size; ++k) {
         const int index = list[k];
         const Word* row = rows + static_cast<size_t>(index) * stride;
-        const int in_x_words = kBlockWords * std::min(row_blocks[index], x_blocks);
-        const int in_y_words = std::min(in_x_words, kBlockWords * y_blocks);
-        int64_t in_x = 0, in_y = 0;
-        for (int t = 0; t < in_x_words; ++t) in_x += __builtin_popcountll(row[t] & x[t]);
-        for (int t = 0; t < in_y_words; ++t) in_y += __builtin_popcountll(row[t] & y[t]);
+        const int in_both = std::min(row_blocks[index], x_blocks);
+        typename Bound::template Sums<Block8> sums;
+        for (int i = 0; i < in_both; ++i) {
+            Block8 shared, block;
+            load(shared, row, i);
+            load(block, x, i);
+            shared &= block;
+            bound.add(sums, shared, i);
+        }
         list[kept] = index;
-        kept += offsets[index] + 2 * (weight_x * in_x + weight_y * in_y) <= bound;
+        kept += offsets[index] - 2 * bound.total(sums) <= limit;
     }
     return kept;
 }
+FEED_POPCOUNT_CLONES int keep_near_rows(const Word* rows, int stride, const int* row_blocks,
+                                        const Word* x, int x_blocks, PivotExtremes bound,
+                                        const Cost* offsets, Cost limit, int* list, int size) {
+    return keep_near_rows<PivotExtremes>(rows, stride, row_blocks, x, x_blocks, bound, offsets,
+                                         limit, list, size);
+}
+FEED_POPCOUNT_CLONES int keep_near_rows(const Word* rows, int stride, const int* row_blocks,
+                                        const Word* x, int x_blocks, PivotSteps bound,
+                                        const Cost* offsets, Cost limit, int* list, int size) {
+    return keep_near_rows<PivotSteps>(rows, stride, row_blocks, x, x_blocks, bound, offsets, limit,
+                                      list, size);
+}
 
-/// What the bound on the cost of a flip is made of: `base` is the part that all flips share, a
-/// pivot that is added raises it by `lightest_added`, a pivot of the center that is cleared
-/// lowers it by `heaviest_cleared`.
-struct FlipBound {
-    Cost base, lightest_added, heaviest_cleared;
-};
-
-/// Of the listed free columns, keep those whose bound over the first kWidth words of their
-/// dependency, plus their own weight, is at most `limit`. Returns their number.
-template <int kWidth, int kRows>
+/// Of the listed free columns, keep those with
+///     base + their own weight + (lower bound for the first blocks of their dependency) <= limit
+/// and return their number.
+template <typename Block, int kBlocks, int kRows, typename Bound>
 __attribute__((always_inline)) inline int keep_cheap_flips(const InformationSet& set,
-                                                           const Cost* weights, FlipBound bound,
-                                                           Cost limit, int* list, int size) {
+                                                           const Cost* weights, const Bound& bound,
+                                                           Cost base, Cost limit, int* list,
+                                                           int size) {
     int kept = 0;
-    const Word* center = set.center.data();
     for (int k = 0; k < size; ++k) {
         const int f = list[k];
-        Word sum[kWidth] = {};
+        Block sum[kBlocks] = {};
         const auto add = [&](int row) __attribute__((always_inline)) {
             const Word* combination = set.row_combination(row);
-            for (int t = 0; t < kWidth; ++t) sum[t] ^= combination[t];
+            for (int i = 0; i < kBlocks; ++i) {
+                Block block;
+                load(block, combination, i);
+                sum[i] ^= block;
+            }
         };
         // always the same number of rows, if there are not too many: no branch to predict
         const RowSlots& slots = set.slots_of_free(f);
@@ -132,38 +258,48 @@ __attribute__((always_inline)) inline int keep_cheap_flips(const InformationSet&
         } else {
             for (int row : set.rows_of_free(f)) add(row);
         }
-        int64_t flipped = 0, cleared = 0;
-        for (int t = 0; t < kWidth; ++t) flipped += __builtin_popcountll(sum[t]);
-        for (int t = 0; t < kWidth; ++t) cleared += __builtin_popcountll(sum[t] & center[t]);
-        const Cost least = bound.base + weights[set.free_columns[f]] +
-                           bound.lightest_added * (flipped - cleared) -
-                           bound.heaviest_cleared * cleared;
+        typename Bound::template Sums<Block> sums;
+        for (int i = 0; i < kBlocks; ++i) bound.add(sums, sum[i], i);
         list[kept] = f;
-        kept += least <= limit;
+        kept += base + weights[set.free_columns[f]] + bound.total(sums) <= limit;
     }
     return kept;
 }
 /// The same with a `width` of 1, 2, 4, 8 or 16 words, at most the stride of the set.
-FEED_POPCOUNT_CLONES int keep_cheap_flips(int width, const InformationSet& set, const Cost* weights,
-                                          FlipBound bound, Cost limit, int* list, int size) {
-    const auto keep = [&]<int kWidth>() __attribute__((always_inline)) {
+template <typename Bound>
+__attribute__((always_inline)) inline int keep_cheap_flips(int width, const InformationSet& set,
+                                                           const Cost* weights, const Bound& bound,
+                                                           Cost base, Cost limit, int* list,
+                                                           int size) {
+    const auto keep = [&]<typename Block, int kBlocks>() __attribute__((always_inline)) {
         constexpr int kSlots = RowSlots::kSlots;
-        return set.half_slots()
-                   ? keep_cheap_flips<kWidth, kSlots / 2>(set, weights, bound, limit, list, size)
-                   : keep_cheap_flips<kWidth, kSlots>(set, weights, bound, limit, list, size);
+        return set.half_slots() ? keep_cheap_flips<Block, kBlocks, kSlots / 2>(
+                                      set, weights, bound, base, limit, list, size)
+                                : keep_cheap_flips<Block, kBlocks, kSlots>(set, weights, bound,
+                                                                           base, limit, list, size);
     };
     switch (width) {
         case 1:
-            return keep.template operator()<1>();
+            return keep.template operator()<Word, 1>();
         case 2:
-            return keep.template operator()<2>();
+            return keep.template operator()<Block2, 1>();
         case 4:
-            return keep.template operator()<4>();
+            return keep.template operator()<Block4, 1>();
         case 8:
-            return keep.template operator()<8>();
+            return keep.template operator()<Block8, 1>();
         default:
-            return keep.template operator()<16>();
+            return keep.template operator()<Block8, 2>();
     }
+}
+FEED_POPCOUNT_CLONES int keep_cheap_flips(int width, const InformationSet& set, const Cost* weights,
+                                          PivotExtremes bound, Cost base, Cost limit, int* list,
+                                          int size) {
+    return keep_cheap_flips<PivotExtremes>(width, set, weights, bound, base, limit, list, size);
+}
+FEED_POPCOUNT_CLONES int keep_cheap_flips(int width, const InformationSet& set, const Cost* weights,
+                                          PivotSteps bound, Cost base, Cost limit, int* list,
+                                          int size) {
+    return keep_cheap_flips<PivotSteps>(width, set, weights, bound, base, limit, list, size);
 }
 
 /// Write first + i for the bits i of x, in increasing order, to `out`, which needs room for 4
@@ -181,12 +317,6 @@ inline int* list_bits(Word x, int first, int* out) {
 
 // Planes of a bit-sliced counter: counts up to 2^16 - 1.
 constexpr int kMaxPlanes = 16;
-
-// Blocks of 2, 4 and 8 words as one value each; the compiler splits them into the registers of
-// the instruction set.
-typedef Word Block2 __attribute__((vector_size(2 * sizeof(Word))));
-typedef Word Block4 __attribute__((vector_size(4 * sizeof(Word))));
-typedef Word Block8 __attribute__((vector_size(8 * sizeof(Word))));
 
 /// Adds to the bit-sliced counters `plane` (num_planes >= 3 bits, a block of columns each), for
 /// every listed row of the bit matrix `table`, one in the columns that the row has. A row is
@@ -522,9 +652,31 @@ std::vector<OsdSearch::Pair> OsdSearch::cheapest_pairs(PivotCost& cost,
                                      << (b % kWordBits);
         }
     }
-    std::vector<Word> added_by_a(stride), cleared_by_a(stride);
+    // The planes of PivotSteps for all pivots. Rounded up, the steps are at least what flipping a
+    // pivot in the center changes, else at most.
+    const auto steps_of_pivots = [&](Cost unit, bool round_up) {
+        std::vector<Word> planes(static_cast<size_t>(PivotSteps::kPlanes) * stride);
+        for (int pivot = 0; pivot < static_cast<int>(set.pivots.size()); ++pivot) {
+            const int t = pivot / kWordBits, bit = pivot % kWordBits;
+            const bool negative = center[t] >> bit & 1;
+            const Cost weight = weights_[set.pivots[pivot]];
+            // the sizes of negative steps are rounded the other way
+            const Cost size = (weight + (negative != round_up ? unit - 1 : 0)) / unit;
+            const Cost steps = negative ? -size : std::min<Cost>(size, PivotSteps::kMost);
+            for (int j = 0; j < PivotSteps::kPlanes; ++j)
+                planes[j * stride + t] |= static_cast<Word>(steps >> j & 1) << bit;
+        }
+        return planes;
+    };
+    // Both for the pairs and for the flips below, the bound by the extremes is used until it lets
+    // many columns pass, which happens if the weights of the pivots differ much, and from then on
+    // the one by steps. Its planes are empty before.
+    constexpr int kManyNear = 16;
+    std::vector<Word> pair_planes;
+    // so large that no step is above kMost
+    const Cost pair_unit =
+        std::max<Cost>(1, (max_pivot_weight + PivotSteps::kMost - 1) / PivotSteps::kMost);
     std::vector<int> near(num_paired);  // the columns b that pass the bounds
-    const int center_blocks = (center_words + kBlockWords - 1) / kBlockWords;
     for (int a = 1; a < num_paired; ++a) {
         if (cancelled(cancel)) break;
         // nothing above this cost can enter the list any more
@@ -535,10 +687,6 @@ std::vector<OsdSearch::Pair> OsdSearch::cheapest_pairs(PivotCost& cost,
         if (single_before[a] - (single[a] - below[a]) > margin || below_before[a] > margin)
             continue;
         const Word* row_a = dependencies + static_cast<size_t>(a) * stride;
-        for (int t = 0; t < kBlockWords * blocks[a]; ++t) {
-            added_by_a[t] = row_a[t] & ~center[t];
-            cleared_by_a[t] = row_a[t] & center[t];
-        }
         int size = 0;
         const auto take_all = [&] {
             for (int b = 0; b < a; ++b) near[size++] = b;
@@ -583,10 +731,16 @@ std::vector<OsdSearch::Pair> OsdSearch::cheapest_pairs(PivotCost& cost,
             }
         }
         if (size == 0) continue;
-        size = keep_near_rows(dependencies, stride, blocks.data(), added_by_a.data(), blocks[a],
-                              cleared_by_a.data(), std::min(blocks[a], center_blocks),
-                              -max_pivot_weight, center_lightest, single.data(), margin,
-                              near.data(), size);
+        const auto keep_near = [&](const auto& bound) {
+            return keep_near_rows(dependencies, stride, blocks.data(), row_a, blocks[a], bound,
+                                  single.data(), margin, near.data(), size);
+        };
+        if (pair_planes.empty()) {
+            size = keep_near(PivotExtremes{center, -center_lightest, max_pivot_weight});
+            if (size > kManyNear) pair_planes = steps_of_pivots(pair_unit, true);
+        }
+        if (!pair_planes.empty())
+            size = keep_near(PivotSteps{pair_planes.data(), stride, pair_unit});
         for (int k = 0; k < size; ++k) {
             const int b = near[k];
             const Word* row_b = dependencies + static_cast<size_t>(b) * stride;
@@ -610,12 +764,20 @@ std::vector<OsdSearch::Pair> OsdSearch::cheapest_pairs(PivotCost& cost,
     std::vector<Word> dependency(stride), touched(words_for(num_words));
     // The first one or two blocks rule out most flips. They are taken for many columns at a time,
     // against the limit at that time, and the columns that remain are tested from the start.
-    constexpr int kFlips = 64;
+    constexpr int kFlips = 64, kManyFlips = 16;
+    std::vector<Word> flip_planes;
+    // so large that no step is below kLeast; a heavy pivot that a flip adds may count too little
+    const Cost flip_unit =
+        std::max<Cost>(1, (center_heaviest - PivotSteps::kLeast - 1) / -PivotSteps::kLeast);
     int flips[kFlips], num_flips = 0, next_flip = 0;
-    const auto keep_cheap = [&](int width) {
-        const FlipBound bound{center_cost - center_after[width], min_pivot_weight, center_heaviest};
-        num_flips =
-            keep_cheap_flips(width, set, weights_.data(), bound, limit_of_list(), flips, num_flips);
+    const auto keep_cheap = [&](const auto& bound) {
+        const auto keep = [&](int width) {
+            num_flips = keep_cheap_flips(width, set, weights_.data(), bound,
+                                         center_cost - center_after[width], limit_of_list(), flips,
+                                         num_flips);
+        };
+        keep(std::min<int>(std::bit_ceil(static_cast<unsigned>(num_words)), kBlockWords));
+        if (num_words >= 2 * kBlockWords) keep(2 * kBlockWords);
     };
     for (int next = num_paired;;) {
         if (next_flip == num_flips) {
@@ -625,9 +787,12 @@ std::vector<OsdSearch::Pair> OsdSearch::cheapest_pairs(PivotCost& cost,
             next += num_flips;
             next_flip = 0;
             if (!set.sparse()) {
-                keep_cheap(
-                    std::min<int>(std::bit_ceil(static_cast<unsigned>(num_words)), kBlockWords));
-                if (num_words >= 2 * kBlockWords) keep_cheap(2 * kBlockWords);
+                if (flip_planes.empty()) {
+                    keep_cheap(PivotExtremes{center, -center_heaviest, min_pivot_weight});
+                    if (num_flips > kManyFlips) flip_planes = steps_of_pivots(flip_unit, false);
+                }
+                if (!flip_planes.empty())
+                    keep_cheap(PivotSteps{flip_planes.data(), stride, flip_unit});
             }
             continue;
         }
@@ -730,9 +895,8 @@ OsdSearch::Status OsdSearch::search(std::span<const uint8_t> syndrome, std::span
         expand(current_, {indices, count});
         DescendedCandidate& word = shortlist.emplace_back();
         if (settings_.keep_raw_supports) word.raw_support = support_;
-        word.cost = moves_.descend_support(support_);
         word.support = support_;
-        for (int column : support_) word.label ^= column_labels_[column];
+        lower(word);
     }
     return Status::kReady;
 }

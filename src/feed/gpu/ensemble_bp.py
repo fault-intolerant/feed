@@ -173,7 +173,7 @@ class Blocks:
             "SIZES": programs.sizes, "KINDS(f)": " ".join(f"f({k}, {w})" for k, w in enumerate(programs.kinds)),
             "TIER": layout.tier, "ROOM": near, "MOST_SHARED": SHARED_BYTES - bp.fixed_room, "STATE": f"{self.state}ull",
             **places, "ALL": whole.n, "ALL_WORDS": whole.words, "FIXED": len(fixed), "MEMORY": int(bp.with_memory),
-            "CHAINS": c.chains,
+            "CHAINS": c.chains, "OWN_WEIGHTS": int(bp.own_weights),
         }
         if not halves:
             defines |= {"PART": f"u{part}", "LEAST_BITS": least}
@@ -223,7 +223,7 @@ class GpuEnsembleBP:
         self.layout, self.halves = layout, halves
         # Teams of blocks if the posteriors do not fit into shared memory, for the same results.
         self.wide = None
-        if wide is not None or halves and not (fits or threads or together):
+        if wide is not None or halves and not (fits or threads or together or plan.factors is not None):
             with suppress(UnsupportedProblem) if wide is None else nullcontext():
                 self.wide = Teams(plan, **{"launches": launches, **(wide or {})})
                 layout.layer, layout.steps = self.wide.layer, int(self.wide.layer.max()) + 1
@@ -231,7 +231,7 @@ class GpuEnsembleBP:
         self.sums = np.dtype(sums or (np.float16 if halves else np.float32))
         self.order = np.argsort(layout.layer, kind="stable")  # of the checks of the reduced problem
         weights, gammas = plan.tables
-        self.with_memory = gammas is not None
+        self.with_memory, self.own_weights = gammas is not None, plan.factors is not None
         self.none = a.n + a.n % 2 if halves else a.n  # the slot of no edge, so that the pairs of columns are without it
         # Shared memory: the posteriors first, then what fits
         near = -(-layout.stored.itemsize * (layout.tier + self.none - a.n) // 8) * 8
@@ -253,6 +253,7 @@ class GpuEnsembleBP:
             np.zeros(1, np.float32) if gammas is None or halves else gammas[:, slots],
             np.zeros(2, np.uint32) if halved is None else halved,
         ))
+        self._columns = cp.asarray(columns[slots])
         self._settings = np.float32(c.scaling), np.int32(c.max_iterations)
         self._scratch = cp.empty(0, np.uint8)
         self._ticket, self._ticket_base = cp.zeros(1, np.uint32), 0
@@ -284,6 +285,10 @@ class GpuEnsembleBP:
             raise ValueError("no error has this syndrome")
         return parts[0]
 
+    def by_slot(self, weights: cp.ndarray) -> cp.ndarray:
+        """The weights of shots, float32 [S, n], as start() wants them."""
+        return weights[:, self._columns]
+
     def reserve(self, shots: int, rows: int) -> None:
         whole = self.plan.arrays
         size = shots * self.plan.config.chains * (whole.n if self.wide else self.plan.reduced.n)
@@ -314,13 +319,15 @@ class GpuEnsembleBP:
         none = np.zeros(0)
         return BPBatch(none, none, none, self._hard, self._reliability)
 
-    def run(self, syndromes: Any, shot: np.ndarray, run: np.ndarray, patience: np.ndarray, row: np.ndarray) -> RunBatch:
-        return self.begin(syndromes, shot, run, patience, row)()
+    def run(self, syndromes: Any, shot: np.ndarray, run: np.ndarray, patience: np.ndarray, row: np.ndarray,
+            weights: Any = None) -> RunBatch:
+        return self.begin(syndromes, shot, run, patience, row, weights)()
 
-    def begin(self, syndromes: Any, shot: np.ndarray, run: np.ndarray, patience: np.ndarray, row: np.ndarray
-              ) -> Callable[[], RunBatch]:
-        """Launches the lanes. Returns the function that waits for the results, which has to come before the next launch."""
-        self.start(syndromes, shot, run, patience, row)
+    def begin(self, syndromes: Any, shot: np.ndarray, run: np.ndarray, patience: np.ndarray, row: np.ndarray,
+              weights: Any = None) -> Callable[[], RunBatch]:
+        """Launches the lanes. Returns the function that waits for the results, which has to come before the next launch.
+        weights: of the shots, by by_slot(), if they have their own."""
+        self.start(syndromes, shot, run, patience, row, weights)
         stream, lanes, order = cp.cuda.get_current_stream(), len(shot), self._order
 
         def wait() -> RunBatch:
@@ -334,9 +341,11 @@ class GpuEnsembleBP:
 
         return wait
 
-    def start(self, syndromes: cp.ndarray, shot: np.ndarray, run: np.ndarray, patience: np.ndarray, row: np.ndarray
-              ) -> None:
+    def start(self, syndromes: cp.ndarray, shot: np.ndarray, run: np.ndarray, patience: np.ndarray, row: np.ndarray,
+              weights: Any = None) -> None:
         lanes = len(shot)
+        if (weights is not None) != self.own_weights:
+            raise ValueError("weights come with the shots if and only if the plan has factors for them")
         self._order = None
         if self.wide:  # lanes of the same run share more accesses to its tables
             self._order = order = np.argsort(run, kind="stable")
@@ -374,7 +383,7 @@ class GpuEnsembleBP:
             self._scratch = cp.empty(workers * blocks.state, np.uint8)
         blocks.kernel((workers,), (blocks.threads,), (
             np.int32(lanes), np.int32(workers), np.uint32(self._ticket_base), self._ticket, *given,
-            syndromes, *blocks.tables, *self._tables, *self._settings, self._scratch, self._chain, *self._pointers[4:],
-            self._hard, self._reliability), shared_mem=blocks.shared)
+            syndromes, *blocks.tables, *self._tables, *([] if weights is None else [weights]), *self._settings,
+            self._scratch, self._chain, *self._pointers[4:], self._hard, self._reliability), shared_mem=blocks.shared)
         if lanes > workers:
             self._ticket_base = (self._ticket_base + lanes) % (1 << 32)

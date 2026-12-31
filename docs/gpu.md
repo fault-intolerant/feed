@@ -104,6 +104,7 @@ A **lane** is one BP run of one shot. BP and OSD take a batch of lanes and treat
 | `src/feed/gpu/stages.py`, `ensemble_stages.py` | What the stages for BP, OSD and the estimator take and return, and what the runs of a shot do |
 | `src/feed/gpu/ensemble_bp.py`, `kernels/bp_tasks.cu` | BP, one block of threads per run |
 | `src/feed/gpu/ensemble_wide.py`, `kernels/bp_team.cu` | BP for problems larger than the shared memory of a processor: teams of blocks decode 16 runs together |
+| `src/feed/gpu/candidates.py` | The words of shots that each have weights of their own, as `Ensemble.candidates` in `cpp/ensemble.cpp` |
 | `src/feed/gpu/layers.py` | Layers of checks that share no column |
 | `src/feed/gpu/osd.py`, `kernels/osd.cu` | OSD and the greedy descent |
 | `src/feed/gpu/words.py`, `pairs.py`, `kernels/pairs.cu` | The words found, which stay on the GPU, and tables for the descent |
@@ -126,6 +127,8 @@ A **lane** is one BP run of one shot. BP and OSD take a batch of lanes and treat
 
 **Single shots.** A launch takes about 14 µs, but a kernel that is on the GPU already starts within 2 µs. So kernels are launched before their work is known and wait for a word from the host, for up to 10 ms. Runs start in groups of 16, later 32, and a search starts on the GPU when its run ends. The patience of a run can depend on votes that are not there yet; then it is guessed, or the run starts with both values. Blocks without a run of their own help with the searches of others.
 
+**Weights for each shot.** For a noise model that depends on the shot, `GpuCandidates` takes the weights of every column with every syndrome, and gives the words and the votes of the classes, without the estimator. Run r multiplies the weights of its shot by row r of a table of factors. The kernels are the same ones, compiled with `OWN_WEIGHTS` (BP) or `OWN_COSTS` (OSD). They cannot sort the moves by costs before the start, so the descent looks at all moves of a column. A column can have a weight of up to 64, and memory strengths are not possible. Several threads can work at the same time, each with an object of its own. The decoder does not use this.
+
 **Classes.** All stages know the class of a word by a label of 64 bits: the observables themselves if there are at most 64, else a fingerprint, with a chance of 2^-64 that two classes share one.
 
 ### Before you change it
@@ -144,6 +147,7 @@ A **lane** is one BP run of one shot. BP and OSD take a batch of lanes and treat
 
 - With all stages on the CPU, the corrections are those of the CPU decoder bit for bit. On the GPU, every schedule gives the same corrections.
 - OSD and the greedy descent equal the CPU code bit for bit, and BP a reference with the same order of the checks.
+- With weights for each shot, the words, their order and the votes are those of `Ensemble.candidates` bit for bit, with BP in float32 and the same order of the checks.
 - The estimator equals `tests/gpu/estimator_model.py`, its rules in plain Python, in every word, class and decision. The CPU estimator leaves the order of equal costs to the C++ library, so it cannot be followed bit for bit.
 - An allocation that fails, wherever it is in a call, changes no result.
 

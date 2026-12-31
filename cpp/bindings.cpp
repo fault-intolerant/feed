@@ -1,13 +1,12 @@
-#include <pybind11/numpy.h>
-#include <pybind11/pybind11.h>
+#include "bindings.hpp"
+
 #include <pybind11/stl.h>
 
 #include <algorithm>
-#include <chrono>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <string>
 
 #include "ensemble.hpp"
 #include "free_energy.hpp"
@@ -19,33 +18,6 @@ using namespace pybind11::literals;
 namespace feed {
 namespace {
 
-constexpr std::chrono::milliseconds kSignalInterval{100};
-
-template <typename T>
-using Array = py::array_t<T, py::array::c_style | py::array::forcecast>;
-
-template <typename T>
-std::span<const T> view(const Array<T>& array, int expected_size, const char* name) {
-    if (array.ndim() != 1 || array.size() != expected_size)
-        throw std::invalid_argument(std::string(name) + " must be a vector of length " +
-                                    std::to_string(expected_size));
-    return {array.data(), static_cast<size_t>(array.size())};
-}
-
-template <typename T>
-std::vector<T> to_vector(const Array<T>& array) {
-    return {array.data(), array.data() + array.size()};
-}
-
-template <typename T>
-Array<T> to_array(const std::vector<T>& values) {
-    return Array<T>(static_cast<py::ssize_t>(values.size()), values.data());
-}
-
-SparseLines to_lines(const Array<int>& offsets, const Array<int>& indices) {
-    return {to_vector(offsets), to_vector(indices)};
-}
-
 /// One row per shot, corrections or observables.
 Array<uint8_t> decode_batch(Ensemble& self, const Array<uint8_t>& syndromes, bool observables) {
     if (syndromes.ndim() != 2 || syndromes.shape(1) != self.num_rows())
@@ -56,12 +28,9 @@ Array<uint8_t> decode_batch(Ensemble& self, const Array<uint8_t>& syndromes, boo
     Array<uint8_t> out(std::vector<size_t>{shots, width});
     const std::span<const uint8_t> in{syndromes.data(), static_cast<size_t>(syndromes.size())};
     const std::span<uint8_t> rows{out.mutable_data(), shots * width};
-    bool interrupted = false;
+    SignalCheck signals;
     {
         const py::gil_scoped_release release;
-        // Let Ctrl-C end a long batch, without asking for the GIL at every shot.
-        using Clock = std::chrono::steady_clock;
-        auto next_check = Clock::now() + kSignalInterval;
         self.decode_batch(
             in, shots,
             [&](size_t shot, const EnsembleResult& result) {
@@ -73,15 +42,9 @@ Array<uint8_t> decode_batch(Ensemble& self, const Array<uint8_t>& syndromes, boo
                     for (int column : result.support) row[column] = 1;
                 }
             },
-            [&] {
-                if (Clock::now() < next_check) return true;
-                next_check = Clock::now() + kSignalInterval;
-                const py::gil_scoped_acquire acquire;
-                interrupted = PyErr_CheckSignals() != 0;
-                return !interrupted;
-            });
+            std::ref(signals));
     }
-    if (interrupted) throw py::error_already_set();
+    signals.rethrow();
     return out;
 }
 
@@ -259,6 +222,12 @@ void bind_ensemble(py::module_& m) {
         .def_readonly("converged_runs", &EnsembleResult::converged_runs)
         .def_readonly("searches", &EnsembleResult::searches)
         .def_readonly("bp_iterations", &EnsembleResult::bp_iterations);
+    py::class_<EnsembleCandidates>(m, "EnsembleCandidates")
+        .def_readonly("words", &EnsembleCandidates::words)
+        .def_readonly("classes", &EnsembleCandidates::classes)
+        .def_readonly("runs_used", &EnsembleCandidates::runs_used)
+        .def_readonly("converged_runs", &EnsembleCandidates::converged_runs)
+        .def_readonly("searches", &EnsembleCandidates::searches);
     py::class_<Ensemble>(m, "Ensemble")
         .def(py::init([](const Problem& problem, const SearchSettings& search,
                          const FreeEnergySettings& estimator, const EnsembleSettings& settings,
@@ -281,6 +250,24 @@ void bind_ensemble(py::module_& m) {
                  return self.decode(s);
              })
         .def("words", &Ensemble::words)
+        .def(
+            "candidates",
+            [](Ensemble& self, const Array<uint8_t>& syndromes, const Array<float>& weights,
+               int first_run, int max_runs) {
+                if (syndromes.ndim() != 2 || weights.ndim() != 2 ||
+                    syndromes.shape(0) != weights.shape(0))
+                    throw std::invalid_argument("expected one row of each array per shot");
+                std::vector<WeightedShot> shots;
+                const auto row = [](const auto& a, py::ssize_t shot) {
+                    return std::span(a.data(shot, 0), static_cast<size_t>(a.shape(1)));
+                };
+                for (py::ssize_t shot = 0; shot < syndromes.shape(0); ++shot)
+                    shots.push_back(
+                        {row(syndromes, shot), row(weights, shot), first_run, max_runs});
+                const py::gil_scoped_release release;
+                return self.candidates(shots);
+            },
+            "syndromes"_a, "weights"_a, "first_run"_a = 0, py::kw_only(), "max_runs"_a)
         .def("decode_batch", &decode_batch, "syndromes"_a, "observables"_a = false);
 }
 
@@ -293,4 +280,5 @@ PYBIND11_MODULE(_core, m) {
     feed::bind_search(m);
     feed::bind_free_energy(m);
     feed::bind_ensemble(m);
+    feed::atom_loss::bind(m);
 }

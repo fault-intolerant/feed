@@ -710,7 +710,7 @@ __device__ Status finish_words(Me m, const Args& a, const Lane& lane, Shared& sh
     solve_words(m, a.problem, lane, a.syndromes, lane->items + N * lane.side, shared.solve, count, key);
     if (m.thread < count) descent.key[m.thread] = key;
     __syncthreads();
-    return finish(m, a, lane, lane->items + N * lane.side, index, descent, count, 0);
+    return finish(m, a, a.problem, lane, lane->items + N * lane.side, index, descent, count, 0);
 }
 
 // ---- blocks -------------------------------------------------------------------------------------

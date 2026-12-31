@@ -1,8 +1,9 @@
-"""Types of the native extension (cpp/bindings.cpp)."""
+"""Types of the native extension (cpp/bindings.cpp and cpp/atom_loss/bindings.cpp)."""
 
-from numpy.typing import ArrayLike
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
-from feed._typing import BitArray, IntArray
+from feed._typing import BitArray, FloatArray, IntArray
 
 class Problem:
     def __init__(
@@ -141,6 +142,18 @@ class EnsembleResult:
     @property
     def bp_iterations(self) -> int: ...
 
+class EnsembleCandidates:
+    @property
+    def words(self) -> list[DescendedCandidate]: ...
+    @property
+    def classes(self) -> list[tuple[int, int]]: ...
+    @property
+    def runs_used(self) -> int: ...
+    @property
+    def converged_runs(self) -> int: ...
+    @property
+    def searches(self) -> int: ...
+
 class Ensemble:
     def __init__(
         self,
@@ -156,4 +169,128 @@ class Ensemble:
     ) -> None: ...
     def decode(self, syndrome: ArrayLike) -> EnsembleResult: ...
     def words(self) -> list[DescendedCandidate]: ...
+    def candidates(
+        self, syndromes: ArrayLike, weights: ArrayLike, first_run: int = 0, *, max_runs: int
+    ) -> list[EnsembleCandidates]: ...
     def decode_batch(self, syndromes: ArrayLike, observables: bool = False) -> BitArray: ...
+
+# Of feed.atom_loss
+
+class LossSimulator:
+    def __init__(
+        self,
+        num_qubits: int,
+        num_measurements: int,
+        num_flags: int,
+        random_if_lost: bool,
+        instructions: ArrayLike,
+        arguments: ArrayLike,
+        targets: ArrayLike,
+        num_parities: tuple[int, int, int],
+        parity_offsets: ArrayLike,
+        measurements: ArrayLike,
+    ) -> None: ...
+    def sample(
+        self, shots: int, seed: int, onsets: bool, threads: int
+    ) -> tuple[BitArray, BitArray, BitArray, BitArray, IntArray | None]: ...
+
+class LossGraph:
+    def __init__(
+        self,
+        *,
+        n_primary: int,
+        n_primary_checks: int,
+        row_offsets: ArrayLike,
+        row_cols: ArrayLike,
+        col_offsets: ArrayLike,
+        col_rows: ArrayLike,
+        time_offsets: ArrayLike,
+        partners: ArrayLike,
+        time_prior: ArrayLike,
+        ratios: ArrayLike,
+        mask_offsets: ArrayLike,
+        mask_cols: ArrayLike,
+        active_offsets: ArrayLike,
+        active_slots: ArrayLike,
+        guard_sources: ArrayLike,
+        private_bias: ArrayLike,
+        pair_cols: ArrayLike,
+        pair_bias: ArrayLike,
+    ) -> None: ...
+    @property
+    def time_prior(self) -> FloatArray: ...  # the numbers themselves, not a copy
+    def sum_loss_times(
+        self, loss_flags: ArrayLike, biases: ArrayLike
+    ) -> tuple[float, FloatArray]: ...
+
+class RunSettings:
+    def __init__(
+        self, search: SearchSettings, ensemble: EnsembleSettings, max_runs: int, scaling: float
+    ) -> None: ...
+
+class RunLoad:
+    @property
+    def sector(self) -> int: ...
+    @property
+    def syndromes(self) -> BitArray: ...
+    @property
+    def weights(self) -> NDArray[np.float32]: ...
+    @property
+    def first_runs(self) -> IntArray: ...
+
+class RunQueue:
+    def take(self, most: int) -> RunLoad | None: ...
+    def give(
+        self,
+        load: RunLoad,
+        start: ArrayLike,
+        offset: ArrayLike,
+        length: ArrayLike,
+        columns: ArrayLike,
+        class_start: ArrayLike,
+        label: ArrayLike,
+        votes: ArrayLike,
+    ) -> None: ...
+    def fail(self, load: RunLoad, error: str) -> None: ...
+    def close(self) -> None: ...
+
+class JointSearchSettings:
+    def __init__(
+        self,
+        iterations: int,
+        block_size: int,
+        window: float,
+        lead: float,
+        first_searches: int,
+        sweeps: int,
+        beam: int,
+        free_words: int,
+    ) -> None: ...
+
+class AtomLossDecoder:
+    def __init__(
+        self,
+        graph: LossGraph,
+        move_offsets: ArrayLike,
+        move_columns: ArrayLike,
+        column_labels: ArrayLike,
+        settings: JointSearchSettings,
+        runs: list[RunSettings],
+        factors: list[NDArray[np.float32]],
+    ) -> None: ...
+    def decode_batch(
+        self, syndromes: ArrayLike, loss_flags: ArrayLike, max_classes: int, threads: int
+    ) -> tuple[NDArray[np.uint32], FloatArray, IntArray, IntArray]: ...
+    def decode_candidates(
+        self,
+        syndrome: ArrayLike,
+        loss_flags: ArrayLike,
+        offsets: ArrayLike,
+        columns: ArrayLike,
+        max_classes: int,
+        threads: int,
+    ) -> tuple[NDArray[np.uint32], FloatArray, IntArray, IntArray]: ...
+    def energies(
+        self, loss_flags: ArrayLike, offsets: ArrayLike, columns: ArrayLike
+    ) -> FloatArray: ...
+    def serve_runs(self) -> RunQueue: ...

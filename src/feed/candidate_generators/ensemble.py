@@ -197,6 +197,33 @@ class EnsembleConfig:
             votes = self.votes if has_light_logical_error(problem, _LIGHT_LOGICAL_ERROR) else 0
         return replace(self, long_patience=long_patience, votes_after_convergence=votes)
 
+    def to_core(
+        self, problem: DecodingProblem
+    ) -> tuple[_core.SearchSettings, _core.EnsembleSettings]:
+        """The native settings of OSD and of the runs, for this problem."""
+        c, checks = self.resolved(problem), problem.num_checks
+        search = SearchSettings(
+            pair_columns=round(c.pair_ratio * checks),
+            single_columns=None if c.single_ratio is None else round(c.single_ratio * checks),
+            shortlist=c.shortlist,
+        )
+        settings = _core.EnsembleSettings(
+            max_iterations=c.max_iterations,
+            patience=c.patience,
+            chains=c.chains,
+            search_every=c.search_every,
+            search_after=c.search_after,
+            votes=c.votes,
+            agree_votes=c.agree_votes,
+            lone_votes=c.lone_votes,
+            gap=c.gap,
+            votes_after_convergence=c.votes_after_convergence,
+            idle_runs=c.idle_runs,
+            long_patience=c.long_patience,
+            scatter=c.scatter,
+        )
+        return search.to_core(), settings
+
     def tables(self, problem: DecodingProblem) -> tuple[np.ndarray, np.ndarray | None]:
         """The log-likelihood ratios and memory strengths of every run, in single precision."""
         shape = (self.max_runs, problem.num_mechanisms)
@@ -233,31 +260,10 @@ class EnsembleGenerator:
         # with a number for every setting that the problem decides
         self.resolved_config = c = self.config.resolved(problem)
         weights, gammas = c.tables(problem)
-        search = SearchSettings(
-            pair_columns=round(c.pair_ratio * problem.num_checks),
-            single_columns=(
-                None if c.single_ratio is None else round(c.single_ratio * problem.num_checks)
-            ),
-            shortlist=c.shortlist,
-        )
-        settings = _core.EnsembleSettings(
-            max_iterations=c.max_iterations,
-            patience=c.patience,
-            chains=c.chains,
-            search_every=c.search_every,
-            search_after=c.search_after,
-            votes=c.votes,
-            agree_votes=c.agree_votes,
-            lone_votes=c.lone_votes,
-            gap=c.gap,
-            votes_after_convergence=c.votes_after_convergence,
-            idle_runs=c.idle_runs,
-            long_patience=c.long_patience,
-            scatter=c.scatter,
-        )
+        search, settings = c.to_core(problem)
         self._native = _core.Ensemble(
             problem.to_core(),
-            search.to_core(),
+            search,
             (free_energy or FreeEnergyConfig()).to_core(),
             settings,
             weights,

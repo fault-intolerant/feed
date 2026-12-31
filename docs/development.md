@@ -30,4 +30,5 @@ Implement the `CandidateGenerator` protocol: return a `CandidatePool` with sorte
 | `test_ensemble.py`, `test_lane_bp_rows.py`, `test_batch.py` | BP and the stopping rule against plain implementations, and that batches and threads change nothing |
 | `test_osd*.py`, `test_truncated_elimination.py` | OSD against exhaustive search and plain elimination |
 | `test_dem_stabilizers.py`, `test_generator_selectors.py` | DEM stabilizers; the three generators by name, and custom ones |
+| `atom_loss/` | `feed.atom_loss` against an exact reference for small codes, `loss_exact`, which shares no code with the decoder, and the circuits against Stim. Needs the compiler `c++` |
 | `gpu/` | The [GPU decoder](gpu.md#tests) against the native code. Run it after changes to `cpp/` too |

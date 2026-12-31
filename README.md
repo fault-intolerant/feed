@@ -4,7 +4,7 @@
 
 **The free energy estimator for decoding (FEED), for quantum error correction.** Different sets of faults can explain the same detector syndrome and flip different logical observables. FEED takes such candidates from another decoder, estimates the free energy of each logical class, and chooses the class with the lowest. The package has FEED, three candidate generators (perturbed BP, Relay-BP and a hybrid with OSD), and versions for CPU and GPU.
 
-It accompanies the paper *FEED: free energy estimator for decoding qLDPC codes under circuit-level noise*, whose results are from version 0.1.0. At the points of the paper, version 0.2.0 is 5 to 13 times faster and about as accurate or more accurate ([comparison and changes](docs/changes-0.2.0.md)).
+It accompanies the paper *FEED: free energy estimator for decoding qLDPC codes under circuit-level noise*, whose results are from version 0.1.0. At the points of the paper, versions since 0.2.0 are 5 to 13 times faster and about as accurate or more accurate ([comparison and changes](docs/changes-0.2.0.md)). New in version 0.3.0 is `feed.atom_loss`, which [decodes atom loss](#decode-atom-loss).
 
 ## Quick start
 
@@ -104,6 +104,23 @@ flips = decoder.predict_observables_batch(syndromes)   # faster, if you need no 
 
 This needs Linux and an NVIDIA GPU. **So far it has been tested on one GPU only, an RTX 4090 D.** There, large batches are 3 to 9 times faster than on 16 cores of the CPU. A few shots get another correction than on the CPU, but the two fail equally often. The first decoder for a problem takes from 20 s to some minutes to compile its kernels. See [the GPU decoder](docs/gpu.md) for limits and times.
 
+## Decode atom loss
+
+In neutral-atom quantum computers, atoms can be lost during the circuit, and a loss is noticed only when the atom is read out. `feed.atom_loss` decodes such shots without knowing the loss times: `AtomLossFEED` sums over them.
+
+```python
+from feed.atom_loss import AtomLossFEED, CSSLossSimulator, build_mid_swap_memory
+
+circuit = build_mid_swap_memory(distance=5, rounds=15, p=0.008, loss_share=0.5)  # surface code
+shots = CSSLossSimulator(circuit).sample(1000, seed=1)
+
+decoder = AtomLossFEED.from_circuit(circuit, threads=4)
+result = decoder.decode_batch(shots.detectors, shots.loss_flags, shots.aux_detectors)
+print("logical failures:", (result.observables != shots.observables).any(axis=1).sum())
+```
+
+It also takes CSS memory circuits of your own with Pauli errors and loss, and candidates from a decoder of yours. [Decoding atom loss](docs/atom_loss.md) has the steps, the settings and the limits.
+
 ## How FEED decides
 
 FEED lowers each candidate by a greedy descent that flips DEM stabilizers, recombines the candidates, and estimates the free energy of each competing class: the energy of its saddle point, the lowest configuration found, minus a local entropy that sums over the low-lying configurations around it. So a class with several low-energy configurations can win even if another class has the cheapest single one.
@@ -121,5 +138,7 @@ Bit k of `logical_class` is observable k. [From the paper to FEED](docs/physics.
 M. He, Y. Gu and C. Xu, *FEED: free energy estimator for decoding qLDPC codes under circuit-level noise*, [arXiv:2612.35012](https://arxiv.org/abs/2612.35012) (2026).
 
 The data and scripts of the paper are on Zenodo: https://doi.org/10.5281/zenodo.25441305.
+
+For `feed.atom_loss`, please also cite M. He, Y. Gu and C. Xu, *AtomLossFEED: decoding delayed erasures with an effective energy* (2026). Its data and scripts are at https://doi.org/10.5281/zenodo.25834416.
 
 [MIT license](LICENSE) · [Example with all three generators](examples/candidate_generators.py) · [Development notes](docs/development.md)

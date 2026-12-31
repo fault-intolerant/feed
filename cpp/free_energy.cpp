@@ -18,24 +18,6 @@ namespace {
 // split() is compiled, or as many as they need if that is more. The results do not depend on it.
 constexpr std::array<size_t, 10> kRowWords{1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 
-// appends the sorted support of a ^ b
-void append_symmetric_difference(std::span<const int> a, std::span<const int> b,
-                                 std::vector<int>& out) {
-    size_t i = 0, j = 0;
-    while (i < a.size() && j < b.size()) {
-        if (a[i] < b[j]) {
-            out.push_back(a[i++]);
-        } else if (b[j] < a[i]) {
-            out.push_back(b[j++]);
-        } else {
-            ++i;
-            ++j;
-        }
-    }
-    out.insert(out.end(), a.begin() + i, a.end());
-    out.insert(out.end(), b.begin() + j, b.end());
-}
-
 }  // namespace
 
 FreeEnergyEstimator::FreeEnergyEstimator(const Problem& problem, const FreeEnergySettings& settings)

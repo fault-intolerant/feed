@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
@@ -66,6 +66,7 @@ CAPACITY = 16384  # lanes of a launch
 KEY_BITS = 64  # of a key of the search: the cost and two indices
 LEAST_UNION = 128  # columns of the words of a lane, below which too many lanes would need a second attempt
 LEAST_COLUMNS = 100  # of the largest cost, which a key should be able to tell apart
+COST_LIMIT = 1 << 26  # of a column: 64 in ln P
 
 _TABLES = ("checks", "cost", "cost_kind", "label", "key", "column_moves", "move_columns", "move_costs",
            "pair_slots", "pair_moves", "lone_start", "lone_move")
@@ -98,6 +99,7 @@ class GpuOSD:
     decision of BP is lowered in place of that. Not thread-safe; use one object per thread.
 
     single_columns: order 1 covers this many of the likeliest free columns, and at least the paired ones; None: all.
+    own_costs: every shot brings costs of its own, and those of the problem are not used.
     """
 
     xp: ModuleType = cp
@@ -109,12 +111,16 @@ class GpuOSD:
         pair_columns: int = 60,
         single_columns: int | None = None,
         shortlist: int = 12,
+        own_costs: bool = False,
         limits: dict[str, int] | None = None,
         roomy: bool = False,
     ) -> None:
         if pair_columns < 0 or not 1 <= shortlist <= 31:
             raise ValueError("pair_columns must not be negative, and shortlist in 1..31")
         self.arrays = a = ProblemArrays.from_problem(problem)
+        self.own_costs = own_costs
+        if own_costs:  # for all bounds
+            a = replace(a, cost=np.full(a.n, COST_LIMIT - 1))
         self._reference = ReferenceOSD(problem, pair_columns=pair_columns, single_columns=single_columns,
                                        shortlist=shortlist)
         rank = self._reference._search.rank
@@ -122,7 +128,7 @@ class GpuOSD:
         words = (a.m + 31) // 32
         column_bits = int(a.n).bit_length()  # of position + 1 <= n
         pair_bits = int(pair_columns).bit_length()
-        if a.m >= 1 << 15 or a.cost.min() < 0 or a.cost.max() >= 1 << 26:
+        if a.m >= 1 << 15 or a.cost.min() < 0 or a.cost.max() >= COST_LIMIT:
             raise UnsupportedProblem("too many checks, or a prior out of range")
         # A word has at most rank + 2 columns. Few have so many expensive ones: with less room, larger costs count as one.
         most_cost = None
@@ -147,6 +153,7 @@ class GpuOSD:
             for smaller in ({"UMAX": 512}, {"PMAX": 64}):
                 if _descent_bytes(size, shortlist, self._support.itemsize) > 49_152:
                     size |= smaller
+        size["OWN_COSTS"] = int(own_costs)
         size["SPILL"] = int(8 * a.m > 24_000)  # with many checks, no fingerprints in shared memory
         size |= {"TOGETHER": 1, "SHARED_ROOM": 49_152, "SIGN_BITS": 8, "COMMON": 1, "SHORT_PRINTS": 0, "FOLLOWED": 0}
         size |= {
@@ -154,8 +161,8 @@ class GpuOSD:
             "MW": moves.shape[1], "MOVES": a.num_moves, "RANK": rank, "WM": words, "WN": a.words,
             "PAIRS": pair_columns, "KEEP": shortlist, "AB": column_bits, "BB": max(pair_bits, 1),
             "SINGLES": min(a.n - rank, a.n if single_columns is None else single_columns),
-            "WEIGHTIEST": int(a.cost.max()), "COSTS": len(costs) if len(costs) <= 16 else 0,
-            "SINGLE": int(pairs.lone_start[-1] > 0), "PAIR_BITS": pairs.bits,
+            "WEIGHTIEST": int(a.cost.max()), "COSTS": len(costs) if len(costs) <= 16 and not own_costs else 0,
+            "SINGLE": int(own_costs or pairs.lone_start[-1] > 0), "PAIR_BITS": pairs.bits,
             **({} if most_cost is None else {"MOST_COST": most_cost}),
         }
         size["DESCENT"] = _descent_bytes(size, shortlist, self._support.itemsize) // 128 * 128 if roomy else 0
@@ -181,14 +188,15 @@ class GpuOSD:
         self._place = _Place()
         # for the lanes that exceed a capacity, with more room in slower memory
         self._second = None if roomy or limits else GpuOSD(
-            problem, pair_columns=pair_columns, single_columns=single_columns, shortlist=shortlist, roomy=True)
+            problem, pair_columns=pair_columns, single_columns=single_columns, shortlist=shortlist,
+            own_costs=own_costs, roomy=True)
         self.fallbacks = 0
         self.fallback_causes: Counter[str] = Counter()
 
     # ---- EnsembleOSD -----------------------------------------------------------------------------
 
     def run(
-        self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray
+        self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray, costs: Any = None
     ) -> OSDBatch:
         lanes, a, size = len(shot), self.arrays, self.size["KEEP"] + 1
         if lanes and (syndromes.shape[1] != a.m or bp.reliability.shape[1] != a.n):
@@ -196,13 +204,13 @@ class GpuOSD:
         if (extra[:-1] > extra[1:]).any():  # start() wants the searches first
             order = np.argsort(extra, kind="stable")
             back = np.argsort(order)
-            batch = self.run(syndromes, shot[order], bp, row[order], extra[order])
+            batch = self.run(syndromes, shot[order], bp, row[order], extra[order], costs)
             assert isinstance(batch, GpuOSDBatch)
             return GpuOSDBatch(*(getattr(batch, name)[back] for name in ("count", *GpuOSDBatch.FIELDS)), batch.owners)
         parts = []
         for start in range(0, lanes, self._capacity):
             part = slice(start, min(start + self._capacity, lanes))
-            parts.append(self.start(syndromes, shot[part], bp, row[part], extra[part]).wait())
+            parts.append(self.start(syndromes, shot[part], bp, row[part], extra[part], costs).wait())
         if len(parts) == 1 and isinstance(parts[0], GpuOSDBatch):
             return parts[0]
         empty = OSDBatch(np.zeros(0, np.int32), np.zeros((0, size), np.int64),
@@ -215,12 +223,13 @@ class GpuOSD:
         return GpuOSDBatch(*fields, np.concatenate([x[0] for x in words]), sum((x[1] for x in words), []))
 
     def begin(
-        self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray
+        self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray, costs: Any = None
     ) -> Callable[[], OSDBatch]:
-        """Launches the lanes, those with an extra word last. Returns the function that waits for the results."""
+        """Launches the lanes, those with an extra word last. Returns the function that waits for the results.
+        costs: int32 [shots, n] on the GPU, below COST_LIMIT, if every shot has its own."""
         if not 0 < len(shot) <= self._capacity:
-            return lambda: self.run(syndromes, shot, bp, row, extra)
-        return self.start(syndromes, shot, bp, row, extra).wait
+            return lambda: self.run(syndromes, shot, bp, row, extra, costs)
+        return self.start(syndromes, shot, bp, row, extra, costs).wait
 
     def store(self) -> Any:
         """Where the ensemble keeps the words of this stage."""
@@ -324,12 +333,15 @@ class GpuOSD:
                 if ahead == threads:
                     raise
 
-    def start(self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray) -> OSDJob:
+    def start(self, syndromes: Any, shot: np.ndarray, bp: BPBatch, row: np.ndarray, extra: np.ndarray, costs: Any = None
+              ) -> OSDJob:
         """Launch at most `_capacity` lanes, on the current stream, those with an extra word last. Waits for the job
         before."""
         lanes, place = len(shot), self._place
         if not 0 < lanes <= self._capacity:
             raise ValueError("no lanes, or more than a job can have")
+        if (costs is not None) != self.own_costs:
+            raise ValueError("costs come with the shots if and only if own_costs is set")
         if place.job is not None:
             place.job.finish()
         self._reserve_workspace(lanes)
@@ -337,6 +349,9 @@ class GpuOSD:
         syndromes = cp.ascontiguousarray(syndromes)
         reliability, hard = cp.ascontiguousarray(bp.reliability), cp.ascontiguousarray(bp.hard)
         args["syndromes"] = syndromes.data.ptr
+        if costs is not None:
+            costs = cp.ascontiguousarray(costs)
+            args["cost"] = costs.data.ptr
         args["reliability"], args["hard"] = reliability.data.ptr, hard.data.ptr
         if reliability.dtype != np.float32:
             raise ValueError("reliabilities must be float32")
@@ -380,7 +395,7 @@ class GpuOSD:
             place.first_ticket = (place.first_ticket + searches) % (1 << 32)
         if not roomy:
             place.found.copy(0, size, 2, stream)
-        inputs = (syndromes, shot, bp, row, extra, reliability, hard)
+        inputs = (syndromes, shot, bp, row, extra, costs, reliability, hard)
         place.job = OSDJob(self, place, lanes, searches, inputs, cp.cuda.get_current_stream())
         return place.job
 
@@ -406,15 +421,15 @@ class GpuOSD:
         if status.max() >= 2:
             overflow = np.flatnonzero(status >= 2)
             self.fallback_causes.update(OVERFLOWS[k - 2] for k in status[overflow])
-            batch = self._search_again(batch, overflow, *inputs[:5])
+            batch = self._search_again(batch, overflow, *inputs[:6])
         return batch
 
     def _search_again(
         self, batch: OSDBatch, lanes: np.ndarray, syndromes: Any, shot: np.ndarray, bp: BPBatch,
-        row: np.ndarray, extra: np.ndarray,
+        row: np.ndarray, extra: np.ndarray, costs: Any,
     ) -> OSDBatch:
         if self._second is not None:
-            found = self._second.run(syndromes, shot[lanes], bp, row[lanes], np.asarray(extra)[lanes])
+            found = self._second.run(syndromes, shot[lanes], bp, row[lanes], np.asarray(extra)[lanes], costs)
             self.fallbacks = self._second.fallbacks
         else:
             self.fallbacks += len(lanes)
@@ -422,9 +437,9 @@ class GpuOSD:
             rows = cp.asarray(row[lanes])
             few = BPBatch(bp.converged, bp.iterations, bp.label, bp.hard[rows].get(),
                           bp.reliability[rows].get())
-            found = self._reference.run(
-                syndromes[cp.asarray(shot[lanes])].get(), index, few, index, np.asarray(extra)[lanes]
-            )
+            mine = cp.asarray(shot[lanes])
+            found = self._reference.run(syndromes[mine].get(), index, few, index, np.asarray(extra)[lanes],
+                                        None if costs is None else costs[mine].get())
         for name in ("count", "cost", "label", "length", "hash"):
             getattr(batch, name)[lanes] = getattr(found, name)
         if isinstance(batch, GpuOSDBatch):

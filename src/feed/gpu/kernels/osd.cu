@@ -13,7 +13,8 @@
 // WEIGHTIEST: the largest cost of a column. COSTS: the number of different costs if there are few, else 0. COMMON (0 or
 // 1): whether order 2 of the FIRST paired columns is done with the center, for which it needs a sum for each pair of
 // them in shared memory. SHORT_PRINTS (0 or 1): fingerprints of 48 instead of 64 bits, to save room. FOLLOWED (0 or 1),
-// for single shots (single_osd.cu): whether other blocks read the log while it grows.
+// for single shots (single_osd.cu): whether other blocks read the log while it grows. OWN_COSTS (0 or 1): whether every
+// shot has costs of its own; then COSTS is 0, and SINGLE is 1.
 // A lane that exceeds a capacity reports which one; osd.py does it again elsewhere.
 
 typedef unsigned char u8;
@@ -47,14 +48,19 @@ enum Status { kReady, kInconsistent, kManyChanges, kLongLog, kLongList, kRankToo
 // Tables of the problem, the same for all lanes.
 struct Problem {
     const short* checks;      // [N][DC], -1: none
-    const int* cost;          // [N]
+    const int* cost;          // [N], or [shots][N] with OWN_COSTS, see PROBLEM_OF
     const u8* cost_kind;      // [N] the number of that cost, if there are few different ones
     const u64* label;         // [N]
     const u64* key;           // [N] of the hash of a word
     const int* column_moves;  // [N][DM], -1: none
     const int* move_columns;  // [moves][MW], -1: none
-    const int* move_costs;    // [moves][MW], 0: none
+    const int* move_costs;    // [moves][MW], 0: none; not with OWN_COSTS
     PairTables pairs;
+    /// Moves in which column c costs more than all others together: number lone_start(c) .. lone_start(c + 1) - 1. With
+    /// OWN_COSTS all moves with c, and lone_move is -1 after the last one.
+    __device__ __forceinline__ int lone_start(int c) const { return OWN_COSTS ? DM * c : pairs.lone_start[c]; }
+    __device__ __forceinline__ int lone_move(int at) const { return OWN_COSTS ? column_moves[at] : pairs.lone_move[at]; }
+    __device__ __forceinline__ bool is_move(int at) const { return !OWN_COSTS || column_moves[at] >= 0; }
 };
 
 /// The arrays of a lane, one after the other: the threads need a single address for all of them. `member` is zero between
@@ -118,6 +124,16 @@ struct Args {
     u32* heap_used; u32* out_offset; u32 heap;  // out_offset: [lanes][KEEP + 1]
     int searches;  // lanes of osd(); those after them are for osd_lower(), which writes a word each, after the others
 };
+
+// The tables for lane `index`, with the costs of its shot.
+#if OWN_COSTS
+#define PROBLEM_OF(index)                  \
+    Problem own = a.problem;               \
+    own.cost += (size_t)a.shot[index] * N; \
+    const Problem& p = own;
+#else
+#define PROBLEM_OF(index) const Problem& p = a.problem;
+#endif
 
 struct SortSpace {
     u32 hist[WARPS][256];
@@ -1885,7 +1901,11 @@ __device__ Status search_groups(Me m, const Problem& p, const Lane& lane, Shared
             lane->pair_cost[number] = mine;
             least = p.cost[column] + t.cost_low[m.thread];
         }
+#if OWN_COSTS  // as the largest cost of the shot is not known: the sum of the costs without their signs
+        const bool heavy = !ROOMY && t.cost[m.thread % 64] - 2 * t.cost_low[m.thread % 64] >= 1ll << 31;
+#else
         const bool heavy = !ROOMY && (u64)t.length[m.thread % 64] * WEIGHTIEST >= 1ull << 31;
+#endif
         if (__syncthreads_or(heavy)) return kHeavySum;
         if (m.thread < 64) t.cost[m.thread] = mine, t.cost_low[m.thread] = least;
         atomicMin(&t.low, (long long)least);
@@ -1988,7 +2008,8 @@ struct Move {
 #pragma unroll
         for (int k = 0; k < MW; ++k) column[k] = p.move_columns[MW * move + k];
 #pragma unroll
-        for (int k = 0; k < MW; ++k) cost[k] = p.move_costs[MW * move + k];
+        for (int k = 0; k < MW; ++k)
+            cost[k] = !OWN_COSTS ? p.move_costs[MW * move + k] : column[k] >= 0 ? p.cost[column[k]] : 0;
 #pragma unroll
         for (int k = 0; k < MW; ++k) member[k] = column[k] >= 0 ? of(column[k]) : 0;
     }
@@ -2141,11 +2162,11 @@ __device__ bool descend(Me m, const Problem& p, const F& of, const G& flip, int 
             });
         }
         if (SINGLE && fits && !listed) {
-            const int begin = mine >= 0 ? p.pairs.lone_start[mine] : 0;
-            const int count = enters ? p.pairs.lone_start[mine + 1] - begin : 0;
+            const int begin = mine >= 0 ? p.lone_start(mine) : 0;
+            const int count = enters ? p.lone_start(mine + 1) - begin : 0;
             each_of_ranges(m.lane, begin, count, [&](int at, int owner, int) {
                 const int by = __shfl_sync(FULL, mine, owner);
-                return add(at >= 0 ? entry_of(p.pairs.lone_move[at], by, -1) : 0);
+                return add(at >= 0 && p.is_move(at) ? entry_of(p.lone_move(at), by, -1) : 0);
             });
         }
     }
@@ -2154,9 +2175,8 @@ __device__ bool descend(Me m, const Problem& p, const F& of, const G& flip, int 
 
 /// The words from number `from` of the shortlist on, `kept` of them, and the optional extra word after them, lowered and
 /// written out.
-__device__ Status finish_some(Me m, const Args& a, const Lane& lane, const u64* sorted, int index,
+__device__ Status finish_some(Me m, const Args& a, const Problem& p, const Lane& lane, const u64* sorted, int index,
                               DescentSpace& s, int from, int kept, const u32* extra) {
-    const Problem& p = a.problem;
     const int words = kept + (extra != 0);
     if (m.thread <= KEEP) s.count[m.thread] = 0;
     if (m.thread == 0) s.num_columns = s.overflow = 0;
@@ -2236,8 +2256,8 @@ __device__ Status finish_some(Me m, const Args& a, const Lane& lane, const u64* 
             if (SINGLE)
                 for (int i = m.thread; i < columns; i += NT) {
                     const int c = s.columns[i];
-                    for (int at = p.pairs.lone_start[c]; at < p.pairs.lone_start[c + 1]; ++at) {
-                        const int move = p.pairs.lone_move[at];
+                    for (int at = p.lone_start(c); at < p.lone_start(c + 1) && p.is_move(at); ++at) {
+                        const int move = p.lone_move(at);
                         const Move x(p, of, move);
                         u32 active = FULL;
 #pragma unroll
@@ -2356,12 +2376,12 @@ __device__ Status finish_some(Me m, const Args& a, const Lane& lane, const u64* 
 
 /// The words of the shortlist and the optional extra word, lowered and written out: all at once, or fewer at a time if
 /// they need more room than there is.
-__device__ Status finish(Me m, const Args& a, const Lane& lane, const u64* sorted, int index,
+__device__ Status finish(Me m, const Args& a, const Problem& p, const Lane& lane, const u64* sorted, int index,
                          DescentSpace& s, int kept, const u32* extra) {
     for (int from = 0, part = kept;;) {
         const int count = min(part, kept - from);
         const bool last = from + count == kept;
-        const Status status = finish_some(m, a, lane, sorted, index, s, from, count, last ? extra : 0);
+        const Status status = finish_some(m, a, p, lane, sorted, index, s, from, count, last ? extra : 0);
         if (status == kReady) {
             if (last) return kReady;
             from += count;
@@ -2404,8 +2424,7 @@ __device__ int list_word(int lane, LowerSpace& s) {
 }
 
 /// The word of lane `index`, lowered and written out, by a block of one warp. The same as finish() without a shortlist.
-__device__ Status lower_word(Me m, const Args& a, LowerSpace& s, int index) {
-    const Problem& p = a.problem;
+__device__ Status lower_word(Me m, const Args& a, const Problem& p, LowerSpace& s, int index) {
     const u32* const word = a.hard + (size_t)WN * a.row[index];
     for (int start = m.lane; start < WN; start += 32 * AT_ONCE) {
         u32 v[AT_ONCE];
@@ -2479,9 +2498,9 @@ __device__ Status lower_word(Me m, const Args& a, LowerSpace& s, int index) {
     if (SINGLE)
         for (int start = 0; start < length; start += 32) {
             const int c = start + m.lane < length ? s.own[start + m.lane] : -1;
-            const int begin = c >= 0 ? p.pairs.lone_start[c] : 0, count = c >= 0 ? p.pairs.lone_start[c + 1] - begin : 0;
+            const int begin = c >= 0 ? p.lone_start(c) : 0, count = c >= 0 ? p.lone_start(c + 1) - begin : 0;
             each_of_ranges(m.lane, begin, count, [&](int at, int owner, int) {
-                const int one = __shfl_sync(FULL, c, owner), move = at >= 0 ? p.pairs.lone_move[at] : -1;
+                const int one = __shfl_sync(FULL, c, owner), move = at >= 0 ? p.lone_move(at) : -1;
                 u64 entry = 0;
                 if (move >= 0) {
                     const Move x(p, of, move);
@@ -2534,7 +2553,8 @@ extern "C" __global__ void __launch_bounds__(32) osd_lower(const Args a) {
     Me m;
     m.thread = m.lane = threadIdx.x, m.warp = 0;
     const int index = a.searches + blockIdx.x;
-    const Status status = lower_word(m, a, shared, index);
+    PROBLEM_OF(index)
+    const Status status = lower_word(m, a, p, shared, index);
     if (m.thread == 0) {
         a.count[index] = status == kReady, a.status[index] = status;
         if (status != kReady) a.out_length[a.searches * KEEP + index] = 0;
@@ -2568,35 +2588,36 @@ __device__ __forceinline__ void decode(const Args& a, Shared& shared, int index,
     const int row = a.row[index];
     const float* reliability = a.reliability + (size_t)row * N;
     const u8* syndrome = a.syndromes + (size_t)a.shot[index] * M;
+    PROBLEM_OF(index)
 
     if (a.extra[index]) {  // a word to be lowered, in place of a search
         const u32* const word = a.hard + (size_t)WN * row;
-        report(m, a, index, finish(m, a, lane, 0, index, descent, 0, word), 0, true);
+        report(m, a, index, finish(m, a, p, lane, 0, index, descent, 0, word), 0, true);
         return;
     }
     // the first free columns and all pivots that are not after them
     lane.side = sort_columns(m, reliability, lane, RANK + max(SINGLES, PAIRS), shared);
     const u64* sorted = lane->items + N * lane.side;
-    Status status = find_pivots(m, a.problem, lane, sorted, syndrome, shared.elimination);
+    Status status = find_pivots(m, p, lane, sorted, syndrome, shared.elimination);
     if (status == kFewColumns) {
         __syncthreads();
         sorted = lane->items + N * sort_columns(m, reliability, lane, N, shared);
-        status = find_pivots(m, a.problem, lane, sorted, syndrome, shared.elimination);
+        status = find_pivots(m, p, lane, sorted, syndrome, shared.elimination);
     }
     __syncthreads();
     if (status == kReady) status = close_set(m, lane, sorted, syndrome, shared);
     Shortlist best = {0, NONE};
-    if (status == kReady) status = search(m, a.problem, lane, syndrome, sorted, shared, best);
+    if (status == kReady) status = search(m, p, lane, syndrome, sorted, shared, best);
     if (status != kReady) {
         report(m, a, index, status, 0, false);
         return;
     }
     const u64 key = m.thread < best.size ? shared.solve.search.list[m.thread] : 0;
     __syncthreads();
-    solve_words(m, a.problem, lane, syndrome, sorted, shared.solve, best.size, key);
+    solve_words(m, p, lane, syndrome, sorted, shared.solve, best.size, key);
     if (m.thread < best.size) descent.key[m.thread] = key;
     __syncthreads();
-    report(m, a, index, finish(m, a, lane, sorted, index, descent, best.size, 0), best.size, false);
+    report(m, a, index, finish(m, a, p, lane, sorted, index, descent, best.size, 0), best.size, false);
 }
 
 extern "C" __global__ void __launch_bounds__(NT, TOGETHER) osd(const Args a) {

@@ -270,6 +270,39 @@ def test_the_whole_shortlist_against_plain_elimination(trial):
                 )
 
 
+@pytest.mark.parametrize("m, n", [(200, 700), (420, 900), (1050, 1400)])
+@pytest.mark.parametrize("weights", ["alike", "uneven", "a few light", "a few heavy"])
+def test_the_shortlist_with_many_checks(m, n, weights):
+    # the bounds that skip flips and pairs depend on the spread of the weights, and they are taken
+    # in blocks of 4, 8 or 16 words
+    rng = np.random.default_rng([m, len(weights)])
+    checks = np.zeros((m, n), np.uint8)
+    checks[rng.integers(m, size=(4, n)), np.arange(n)] = 1
+    low, high, others = {
+        "alike": (4.0, 7.0, None),
+        "uneven": (0.0, 9.0, None),
+        "a few light": (4.0, 7.0, 0.05),
+        "a few heavy": (0.5, 1.0, 600.0),
+    }[weights]
+    llrs = rng.uniform(low, high, n)
+    if others is not None:
+        llrs[rng.choice(n, size=n // 40, replace=False)] = others
+    priors = 1 / (1 + np.exp(llrs))
+    problem = DecodingProblem.from_matrices(checks, np.zeros((1, n), np.uint8), priors)
+    costs = np.array([round(float(x) * COST_UNIT) for x in np.log((1 - priors) / priors)])
+    settings = SearchSettings(
+        pair_columns=m // 4, single_columns=n, shortlist=12, keep_raw_supports=True
+    )
+    search = _core.OsdSearch(problem.to_core(), settings.to_core())
+    for errors in (0.02,) if m > 1000 else (0.01, 0.1):
+        syndrome = (checks @ (rng.random(n) < errors) % 2).astype(np.uint8)
+        posterior = llrs * rng.uniform(-0.2, 2.0, n)
+        found = [
+            list(map(int, c.raw_support)) for c in search.search_shortlist(syndrome, posterior)
+        ]
+        assert found == _cheapest_words(checks, costs, syndrome, posterior, m // 4, n, 12)
+
+
 @pytest.mark.parametrize("num_rows, num_columns", [(3, 0), (0, 0), (0, 3), (3, 2)])
 def test_an_empty_check_matrix(num_rows, num_columns):
     problem = DecodingProblem.from_matrices(

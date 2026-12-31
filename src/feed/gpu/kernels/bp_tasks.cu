@@ -17,7 +17,8 @@
 // TASKS, the most of a warp; KINDS(f), f(k, W) for each kind k of tasks; WIDTH, the largest W; GROUP, edges per load;
 // SIZES, the checks with their padding; PART and LEAST_BITS, for the messages without HALVES; SUM_UNIT, of the sums.
 // TIER, the slots with posteriors in shared memory, N + 1 for all; ROOM, bytes of shared memory, and AT_..., where the
-// parts of it begin; STATE, bytes of a worker in global memory.
+// parts of it begin; STATE, bytes of a worker in global memory. OWN_WEIGHTS (0 or 1): whether every shot has weights of
+// its own, which the runs multiply by their factors.
 
 #include <cuda_fp16.h>
 
@@ -408,9 +409,12 @@ extern "C" __global__ __launch_bounds__(THREADS, TOGETHER) void bp_tasks(
     const u32* __restrict__ slot_checks,   // [N][DEGREE_WORDS], two checks in a word, M: none
     const int* __restrict__ slot_column,   // [N + FIXED], columns of the whole problem
     const u64* __restrict__ slot_key,      // [N]
-    const REAL* __restrict__ run_llr,      // [runs][N], by slot
+    const REAL* __restrict__ run_llr,      // [runs][N], by slot; the factors with OWN_WEIGHTS
     const REAL* __restrict__ run_gamma,    // likewise, if MEMORY
     const uint2* __restrict__ run_memory,  // [runs][COLUMN_PAIRS], both in float16 for the two columns of a pair
+#if OWN_WEIGHTS
+    const REAL* __restrict__ shot_llr,     // [shots][N], by slot
+#endif
     REAL scaling, int limit,
     char* __restrict__ scratch,            // [workers][STATE]
     POSTERIOR* __restrict__ chain,         // [shots][CHAINS][N], the last posteriors of runs run % CHAINS
@@ -446,6 +450,12 @@ extern "C" __global__ __launch_bounds__(THREADS, TOGETHER) void bp_tasks(
         const size_t slot = lane_slot[lane];
         const u8* const syndrome = syndromes + (size_t)lane_shot[lane] * (M + FIXED);
         const REAL* const llr = run_llr + (size_t)run * N;
+#if OWN_WEIGHTS
+        const REAL* const own = shot_llr + (size_t)lane_shot[lane] * N;
+#define START(u) (llr[u] * own[u])
+#else
+#define START(u) llr[u]
+#endif
         const REAL* const gamma = run_gamma + (size_t)run * N;
         const uint2* const memory = run_memory + (size_t)run * COLUMN_PAIRS;
         POSTERIOR* const link = chain + ((size_t)lane_shot[lane] * CHAINS + (CHAINS ? run % (CHAINS + !CHAINS) : 0)) * N;
@@ -458,7 +468,7 @@ extern "C" __global__ __launch_bounds__(THREADS, TOGETHER) void bp_tasks(
 #pragma unroll
             for (int k = 0; k < 2 * AT_ONCE; ++k) {
                 const int u = min(v + k * THREADS, N - 1);
-                x[k] = goes_on ? (REAL)link[u] : llr[u];
+                x[k] = goes_on ? (REAL)link[u] : START(u);
             }
 #pragma unroll
             for (int k = 0; k < 2 * AT_ONCE; ++k) {

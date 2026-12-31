@@ -7,7 +7,7 @@ the last posteriors of the chains of a shot.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Protocol
 
@@ -80,6 +80,8 @@ class EnsemblePlan:
 
     problem: DecodingProblem
     config: EnsembleConfig  # with a number for every setting that the problem decides
+    factors: np.ndarray | None = field(default=None, compare=False)
+    """float32 [runs, n]: every shot comes with weights of its own, and run r multiplies them by factors[r]."""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "config", self.config.resolved(self.problem))
@@ -117,8 +119,9 @@ class EnsemblePlan:
 
     @cached_property
     def tables(self) -> tuple[np.ndarray, np.ndarray | None]:
-        """Weights and memory strengths of the runs, float32 [runs, columns that BP sees]."""
-        weights, gammas = self.config.tables(self.problem)
+        """Weights, or the factors of those of a shot, and memory strengths of the runs, float32 [runs, columns that
+        BP sees]."""
+        weights, gammas = self.config.tables(self.problem) if self.factors is None else (self.factors, None)
         columns = self.unit_rows.columns
         return tuple(None if x is None else np.ascontiguousarray(x[:, columns])  # type: ignore[return-value]
                      for x in (weights, gammas))

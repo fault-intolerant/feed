@@ -100,7 +100,12 @@ class OsdSearch {
     Status search(std::span<const uint8_t> syndrome, std::span<const double> llrs,
                   std::vector<DescendedCandidate>& shortlist, const CancelFlag* cancel = nullptr);
 
+    /// From now on the columns cost so much, instead of the weights of the problem.
+    void set_weights(std::span<const float> weights);
+
     void greedy_descent(std::span<uint8_t> word) { moves_.greedy_descent(word); }
+    /// Greedy descent of a sorted support in place; fills cost and label.
+    void lower(DescendedCandidate& word);
     double score(std::span<const uint8_t> word) const;
     Label label(std::span<const uint8_t> word) const;
     int rank() const { return builder_.rank(); }
@@ -120,7 +125,7 @@ class OsdSearch {
 
     int num_rows_, num_columns_;
     SearchSettings settings_;
-    std::vector<Cost> weights_;  // of the priors
+    std::vector<Cost> weights_;  // of the priors, or the last ones of set_weights
     std::vector<Label> column_labels_;
     bool uniform_weights_;
     InformationSetBuilder builder_;

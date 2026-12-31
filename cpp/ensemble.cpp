@@ -138,6 +138,9 @@ class Ensemble::Searcher {
             OsdSearch::Status::kInconsistentSyndrome)
             throw std::invalid_argument("no error has this syndrome");
     }
+    /// See OsdSearch.
+    void set_weights(std::span<const float> weights) { search_.set_weights(weights); }
+    void lower(DescendedCandidate& word) { search_.lower(word); }
 
   private:
     const Shared& shared_;
@@ -422,23 +425,67 @@ class Ensemble::Worker {
     virtual ~Worker() = default;
     /// Decode the shots that `next` hands out until it returns false. `slots` shots at a time.
     virtual void decode(int slots, const Next& next, const Sink& sink) = 0;
+    /// The words of shots with weights of their own, up to `slots` at a time. Without helpers.
+    virtual std::vector<EnsembleCandidates> candidates(int slots,
+                                                       std::span<const WeightedShot> shots) = 0;
     virtual const std::vector<DescendedCandidate>& words() const = 0;
 };
 
 template <int kLanes>
 class Ensemble::LaneWorker : public Ensemble::Worker {
   public:
-    /// With helpers, for one shot at a time.
-    explicit LaneWorker(const Shared& shared, Helpers* helpers = nullptr)
+    /// With helpers, for one shot at a time. decode() needs the estimator, candidates() does not.
+    explicit LaneWorker(const Shared& shared, Helpers* helpers = nullptr, bool estimates = true)
         : shared_(shared),
           settings_(shared.settings),
           bp_(shared.graph),
           searcher_(shared),
-          estimator_(shared.problem, shared.estimator, shared.moves),
-          helpers_(helpers) {}
+          helpers_(helpers) {
+        if (estimates) estimator_.emplace(shared.problem, shared.estimator, shared.moves);
+    }
 
     void decode(int slots, const Next& next, const Sink& sink) override {
+        decode(slots, next, [&](const Shot& shot) { sink(shot.id, shot.result); }, {});
+    }
+
+    std::vector<EnsembleCandidates> candidates(int slots,
+                                               std::span<const WeightedShot> shots) override {
+        std::vector<EnsembleCandidates> out(shots.size());
+        size_t given = 0;
+        decode(
+            slots,
+            [&](size_t& id, std::span<const uint8_t>& syndrome) {
+                if (given == shots.size()) return false;
+                id = given++;
+                syndrome = shots[id].syndrome;
+                return true;
+            },
+            [&](Shot& shot) {
+                EnsembleCandidates& found = out[shot.id];
+                found.words = std::move(shot.words);
+                for (const Class& c : shot.classes) found.classes.push_back({c.label, c.votes});
+                found.runs_used = shot.result.runs_used;
+                found.converged_runs = shot.result.converged_runs;
+                found.searches = shot.result.searches;
+            },
+            shots);
+        return out;
+    }
+
+    const std::vector<DescendedCandidate>& words() const override {
+        static const std::vector<DescendedCandidate> none;
+        return shots_.empty() ? none : shots_[0].words;
+    }
+
+  private:
+    struct Shot;
+
+    /// weighted: empty, or the shots by their ids.
+    template <typename Done>
+    void decode(int slots, const Next& next, const Done& sink,
+                std::span<const WeightedShot> weighted) {
         if (static_cast<int>(shots_.size()) < slots) shots_.resize(slots);
+        weighed_ = nullptr;
         for (Shot& shot : shots_) shot.busy = false;
         lanes_.fill(Lane{});
         const struct Clear {
@@ -455,8 +502,9 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
                     more = false;
                     return false;
                 }
-                if (begin(shot, syndrome)) return true;
-                sink(shot.id, shot.result);  // the zero syndrome
+                if (begin(shot, syndrome, weighted.empty() ? nullptr : &weighted[shot.id]))
+                    return true;
+                sink(shot);  // the zero syndrome
             }
             return false;
         };
@@ -489,17 +537,11 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
                     if (l.shot == &shot) l = Lane{};
                 shot.busy = false;
                 if (helpers_) helpers_->clear();
-                sink(shot.id, shot.result);
+                sink(shot);
             }
         }
     }
 
-    const std::vector<DescendedCandidate>& words() const override {
-        static const std::vector<DescendedCandidate> none;
-        return shots_.empty() ? none : shots_[0].words;
-    }
-
-  private:
     static constexpr int kKeptRuns = 16;
     /// Runs that may be started beyond those used if the patience of a run depends on earlier runs:
     /// as many as there are lanes. Fixed, so that the result does not depend on the lanes.
@@ -514,6 +556,8 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
         bool busy = false;
         bool searching = false;  // whether failed runs are searched
         size_t id = 0;
+        const WeightedShot* own = nullptr;  // with weights of its own
+        int max_runs = 0;
         std::vector<uint8_t> syndrome, reduced;
         std::vector<int> fixed;
         int started = 0, used = 0, failed = 0;  // runs
@@ -532,11 +576,13 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
     };
 
     /// Returns false if the shot is already decoded.
-    bool begin(Shot& shot, std::span<const uint8_t> syndrome) {
+    bool begin(Shot& shot, std::span<const uint8_t> syndrome, const WeightedShot* own) {
         shot.result = {};
+        shot.own = own;
+        shot.max_runs = own ? own->max_runs : shared_.max_runs;
         shot.syndrome.assign(syndrome.begin(), syndrome.end());
         shot.words.clear();
-        if (std::all_of(syndrome.begin(), syndrome.end(), [](uint8_t s) { return s == 0; }))
+        if (!own && std::all_of(syndrome.begin(), syndrome.end(), [](uint8_t s) { return s == 0; }))
             return false;
         if (!shared_.unit_rows.reduce(syndrome, shot.reduced, shot.fixed))
             throw std::invalid_argument("no error has this syndrome");
@@ -545,7 +591,7 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
         // few shots need many runs: the later ones do not keep their vectors
         for (int run = kKeptRuns; run < shot.started; ++run) shot.runs[run].release();
         shot.started = shot.used = shot.failed = 0;
-        shot.runs.resize(shared_.max_runs);
+        shot.runs.resize(shot.max_runs);
         for (Run& run : shot.runs) {
             run.done = run.searched = false;
             run.search = Run::Search::kNone;
@@ -575,7 +621,7 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
     }
 
     bool can_start(const Shot& shot) const {
-        if (!shot.busy || shot.started == shared_.max_runs) return false;
+        if (!shot.busy || shot.started == shot.max_runs) return false;
         if (shot.started - shot.used >= most_ahead()) return false;
         const int before = shot.started - settings_.chains;
         return settings_.chains == 0 || before < 0 || shot.runs[before].done;
@@ -645,12 +691,21 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
         const int run = shot.started++;
         const bool first = run < std::max(1, settings_.chains);
         lanes_[lane] = {{patience(shot, run)}, &shot, run};
+        const int row = shot.own ? shot.own->first_run + run : run;
+        std::span<const float> weights = shared_.row(shared_.weights, row);
+        if (shot.own) {
+            const std::span<const int> columns = shared_.unit_rows.columns();
+            run_weights_.resize(columns.size());
+            for (size_t j = 0; j < columns.size(); ++j)
+                run_weights_[j] = shot.own->weights[columns[j]] * weights[j];
+            weights = run_weights_;
+        }
         std::span<const float> posterior;
         if (!first && settings_.chains > 0) {
             posterior = shot.runs[run - settings_.chains].posterior;
         }
-        bp_.start(lane, shot.reduced, shared_.row(shared_.weights, run), shared_.scalings[run],
-                  shared_.row(shared_.gammas, run), posterior);
+        bp_.start(lane, shot.reduced, weights, shared_.scalings[row],
+                  shared_.row(shared_.gammas, row), posterior);
     }
 
     void finish_run(int lane, bool converged) {
@@ -674,7 +729,7 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
     /// Use the runs that have ended, in order. Returns whether the shot is decoded.
     bool advance(Shot& shot) {
         bool stop = false;
-        for (; !stop && shot.used < shared_.max_runs && is_ready(shot); note_votes(shot)) {
+        for (; !stop && shot.used < shot.max_runs && is_ready(shot); note_votes(shot)) {
             if (is_idle(shot)) {
                 stop = true;
                 break;
@@ -699,11 +754,20 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
                 if (++shot.failed % settings_.search_every == 0)
                     stop = search(shot) && settled(shot);
         }
-        if (!stop && shot.used < shared_.max_runs) return false;
+        if (!stop && shot.used < shot.max_runs) return false;
         if (shot.words.empty()) search(shot);
         shot.result.runs_used = shot.used;
-        shot.result.support = estimator_.estimate(shot.words).support;
+        if (!shot.own) shot.result.support = estimator_->estimate(shot.words).support;
         return true;
+    }
+
+    /// The searcher with the weights of this shot.
+    Searcher& searcher(const Shot& shot) {
+        if (shot.own && shot.own != weighed_) {
+            searcher_.set_weights(shot.own->weights);
+            weighed_ = shot.own;
+        }
+        return searcher_;
     }
 
     /// After each run used: what the patience of later runs depends on.
@@ -745,7 +809,7 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
             word.support.insert(word.support.end(), shot.fixed.begin(), shot.fixed.end());
             std::sort(word.support.begin(), word.support.end());
         }
-        word.cost = estimator_.greedy_descent(word.support, word.label);
+        searcher(shot).lower(word);
         add_word(shot, std::move(word), converged_votes(), true);
     }
 
@@ -803,7 +867,7 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
                 break;
             }
             if (state == Run::Search::kNone || state == Run::Search::kQueued) {
-                searcher_.search(shot.syndrome, shot.fixed, best->reliability, shortlist);
+                searcher(shot).search(shot.syndrome, shot.fixed, best->reliability, shortlist);
                 // No run is searched twice: the next one that fails here writes to the same memory,
                 // which is still in the caches. The runs of helpers take memory of their own.
                 if (!helpers_) spare_.push_back(std::exchange(best->reliability, {}));
@@ -824,12 +888,14 @@ class Ensemble::LaneWorker : public Ensemble::Worker {
     const EnsembleSettings& settings_;
     LaneBP<kLanes> bp_;
     Searcher searcher_;
-    FreeEnergyEstimator estimator_;
+    std::optional<FreeEnergyEstimator> estimator_;
     Helpers* helpers_;
     std::deque<Shot> shots_;
     std::array<Lane, kLanes> lanes_;
     std::vector<DescendedCandidate> shortlist_;
     std::vector<std::vector<float>> spare_;  // reliabilities of runs that have been searched
+    const WeightedShot* weighed_ = nullptr;  // the shot whose weights the searcher has
+    std::vector<float> run_weights_;         // scratch: of a run of such a shot
 };
 
 Ensemble::Ensemble(const Problem& problem, const SearchSettings& search,
@@ -874,12 +940,22 @@ Ensemble::Ensemble(const Problem& problem, const SearchSettings& search,
     single_ = std::make_unique<LaneWorker<4>>(*shared_, helpers_.get());
 }
 
+Ensemble::Ensemble(std::shared_ptr<const Shared> shared)
+    : shared_(std::move(shared)), threads_(1) {}
+
 Ensemble::~Ensemble() = default;
+
+std::unique_ptr<Ensemble> Ensemble::sibling() const {
+    return std::unique_ptr<Ensemble>(new Ensemble(shared_));
+}
 
 int Ensemble::num_rows() const { return shared_->problem.num_rows; }
 int Ensemble::num_columns() const { return shared_->problem.num_columns(); }
 int Ensemble::num_observables() const { return shared_->problem.observable_rows.size(); }
-const std::vector<DescendedCandidate>& Ensemble::words() const { return single_->words(); }
+const std::vector<DescendedCandidate>& Ensemble::words() const {
+    static const std::vector<DescendedCandidate> none;
+    return single_ ? single_->words() : none;
+}
 
 void Ensemble::observables_of(std::span<const int> support, std::span<uint8_t> flips) const {
     std::fill(flips.begin(), flips.end(), 0);
@@ -888,6 +964,7 @@ void Ensemble::observables_of(std::span<const int> support, std::span<uint8_t> f
 }
 
 EnsembleResult Ensemble::decode(std::span<const uint8_t> syndrome) {
+    if (!single_) single_ = std::make_unique<LaneWorker<4>>(*shared_);  // of a sibling
     EnsembleResult result;
     bool given = false;
     single_->decode(
@@ -900,6 +977,23 @@ EnsembleResult Ensemble::decode(std::span<const uint8_t> syndrome) {
         },
         [&](size_t, const EnsembleResult& r) { result = r; });
     return result;
+}
+
+std::vector<EnsembleCandidates> Ensemble::candidates(std::span<const WeightedShot> shots) {
+    for (const WeightedShot& shot : shots) {
+        if (shot.syndrome.size() != static_cast<size_t>(num_rows()) ||
+            shot.weights.size() != static_cast<size_t>(num_columns()))
+            throw std::invalid_argument(
+                "a shot needs one entry per check and one weight per column");
+        if (shot.first_run < 0 || shot.max_runs < 1 ||
+            shot.max_runs > shared_->max_runs - shot.first_run)
+            throw std::invalid_argument("the runs of a shot must be in the table");
+        for (float weight : shot.weights)
+            if (!(weight >= 0 && std::isfinite(weight)))
+                throw std::invalid_argument("weights must be finite and not negative");
+    }
+    if (!weighted_) weighted_ = std::make_unique<LaneWorker<8>>(*shared_, nullptr, false);
+    return weighted_->candidates(8, shots);
 }
 
 void Ensemble::decode_batch(std::span<const uint8_t> syndromes, size_t num_shots,

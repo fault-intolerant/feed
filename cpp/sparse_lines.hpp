@@ -5,6 +5,24 @@
 
 namespace feed {
 
+/// Appends the positions that only one of two sorted lists has, sorted.
+inline void append_symmetric_difference(std::span<const int> a, std::span<const int> b,
+                                        std::vector<int>& out) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] < b[j]) {
+            out.push_back(a[i++]);
+        } else if (b[j] < a[i]) {
+            out.push_back(b[j++]);
+        } else {
+            ++i;
+            ++j;
+        }
+    }
+    out.insert(out.end(), a.begin() + i, a.end());
+    out.insert(out.end(), b.begin() + j, b.end());
+}
+
 /// The rows (or the columns) of a sparse binary matrix, as sorted lists of nonzero positions.
 class SparseLines {
   public:
@@ -15,6 +33,8 @@ class SparseLines {
 
     int size() const { return static_cast<int>(offsets_.size()) - 1; }
     int length(int line) const { return offsets_[line + 1] - offsets_[line]; }
+    /// Entries before the line, or all of them for line size().
+    int offset(int line) const { return offsets_[line]; }
     std::span<const int> operator[](int line) const {
         return {indices_.data() + offsets_[line], static_cast<size_t>(length(line))};
     }

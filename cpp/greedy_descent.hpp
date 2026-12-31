@@ -68,8 +68,10 @@ struct MoveTables {
 /// column) or as supports; both forms follow the same trajectory.
 class GreedyDescent {
   public:
-    /// Refers to the tables and the weights, which must outlive this object and keep their values.
+    /// Refers to the tables and the weights, which must outlive this object.
     GreedyDescent(const MoveTables& tables, const std::vector<Cost>& weights);
+    /// To be called after a change of the weights, before anything else.
+    void weights_changed();
 
     /// Lower a word given by one byte (0 or 1) per column.
     void greedy_descent(std::span<uint8_t> word);
@@ -116,8 +118,12 @@ class GreedyDescent {
 
     const MoveTables* tables_;
     const std::vector<Cost>* weights_;
-    // for each column the moves that have a positive gain if this is their only column in the word
-    SparseLines lone_moves_;
+    static constexpr int kUnknown = -1;
+    /// The moves that have a positive gain if this is their only column in the word.
+    std::span<const int> lone_moves(int column);
+    // These moves in the places of all moves of the column in tables_->moves_of_column, and their
+    // number, or kUnknown until they are needed: few columns are met with the same weights.
+    std::vector<int> lone_moves_, num_lone_;
 
     // The current word as a bitmap and, between calls, as a list. It is kept from one call to the
     // next, since successive words share most of their columns.

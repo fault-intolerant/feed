@@ -58,7 +58,7 @@ GENERATORS = {
 
 
 def test_default_settings():
-    assert feed.__version__ == "0.2.0"
+    assert feed.__version__ == "0.3.0"
     assert asdict(FreeEnergyConfig()) == FREE_ENERGY
     assert asdict(EnsembleConfig()) == PERTURBED_BP
     for name, settings in GENERATORS.items():

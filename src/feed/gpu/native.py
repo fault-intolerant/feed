@@ -36,6 +36,7 @@ def library() -> Any:
         ("ballots_consume", i, p, i, p, p, p),
         ("ballots_counts", None, p, i, p, p),
         ("ballots_words", None, p, i, p, p, p, p, p, p, p),
+        ("ballots_classes", i, p, i, p, p, p, p),
         ("ballots_places", i, p, i, p, i, p, p),
     ):
         function = getattr(found, name)

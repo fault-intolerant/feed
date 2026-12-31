@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feed-qec"
-version = "0.2.0"
+version = "0.3.0"
 description = "FEED, the free energy estimator for decoding, for quantum error correction"
 license = "MIT"
 license-files = ["LICENSE"]

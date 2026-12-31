@@ -612,3 +612,57 @@ def test_votes_after_convergence_as_an_argument(circuit_problem):
             config(argument, setting)
     with pytest.raises(ValueError, match="nonnegative"):
         config(-1, None)
+
+
+def weighted_pair(problem, runs, seed):
+    """Factors for each run, and weights for each of six shots."""
+    rng = np.random.default_rng(seed)
+    # Such weights are costs without rounding
+    weights = np.round(rng.uniform(0.5, 6, (6, problem.num_mechanisms)) * 1024) / 1024
+    weights = weights.astype(np.float32)
+    factors = rng.uniform(0.8, 1.2, (runs, problem.num_mechanisms)).astype(np.float32)
+    return factors, weights
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, {"search_every": 1}, {"search_every": 1, "votes": 2, "agree_votes": 2}],
+)
+def test_weights_of_a_shot(capacity_problem, changes):
+    """Candidates with the weights of a shot are those of an ensemble for these weights."""
+    p, runs, first = capacity_problem, 12, 3
+    factors, weights = weighted_pair(p, runs, 11)
+    rng = np.random.default_rng(12)
+    syndromes = np.array([p.syndrome_of(p.sample_error(rng)) for _ in weights], np.uint8)
+    scalings = np.resize([0.85, 0.7, 0.8], runs)
+    ensemble = build(p, factors, scalings, **changes)
+    together = ensemble.candidates(syndromes, weights, first, max_runs=runs - first)
+    for s, w, found in zip(syndromes, weights, together, strict=True):
+        own = replace(p, priors=1 / (1 + np.exp(w.astype(float))))
+        other = build(own, (w * factors)[first:], scalings[first:], **changes)
+        used = other.decode(s)
+        for one in (found, *ensemble.candidates(s[None], w[None], first, max_runs=runs - first)):
+            assert (one.runs_used, one.converged_runs, one.searches) == (
+                used.runs_used,
+                used.converged_runs,
+                used.searches,
+            )
+            assert [(list(x.support), x.cost, x.label) for x in one.words] == [
+                (list(x.support), x.cost, x.label) for x in other.words()
+            ]
+            assert sorted(x for x, _ in one.classes) == sorted({x.label for x in one.words})
+
+
+def test_candidates_of_wrong_input(capacity_problem):
+    p, runs = capacity_problem, 4
+    factors, weights = weighted_pair(p, runs, 1)
+    ensemble = build(p, factors, np.full(runs, 0.8))
+    s, w = np.zeros((1, p.num_checks), np.uint8), weights[:1]
+    for first, most in ((-1, 1), (0, 0), (0, runs + 1), (runs, 1)):
+        with pytest.raises(ValueError):
+            ensemble.candidates(s, w, first, max_runs=most)
+    for bad in (-w, np.full_like(w, np.nan), np.full_like(w, np.inf), w[:, 1:], weights[:2]):
+        with pytest.raises(ValueError):
+            ensemble.candidates(s, bad, max_runs=1)
+    with pytest.raises(ValueError):
+        ensemble.candidates(s[:, 1:], w, max_runs=1)

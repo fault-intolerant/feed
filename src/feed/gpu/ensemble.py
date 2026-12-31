@@ -172,6 +172,14 @@ class _Ballots:
         self.host.ballots_words(self._ballots, len(shots), *pointers(shots, *out))
         return out
 
+    def classes(self, shots: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """start, label, votes."""
+        here = len(shots), shots.ctypes.data
+        count = self.host.ballots_classes(self._ballots, *here, 0, 0, 0)
+        out = np.empty(len(shots) + 1, np.int64), np.empty(count, np.uint64), np.empty(count, np.int64)
+        self.host.ballots_classes(self._ballots, *here, *pointers(*out))
+        return out
+
     def places(self, shots: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Address and length of all words of these shots."""
         count = self.host.ballots_places(self._ballots, len(shots), shots.ctypes.data, 0, 0, 0)

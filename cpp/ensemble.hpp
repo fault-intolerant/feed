@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "free_energy.hpp"
@@ -53,6 +54,21 @@ struct EnsembleResult {
     int64_t bp_iterations = 0;  // of the runs used
 };
 
+/// A shot whose columns have weights of their own. Its run r is run first_run + r of the table, and
+/// it has at most max_runs runs. All of them must be in the table.
+struct WeightedShot {
+    std::span<const uint8_t> syndrome;
+    std::span<const float> weights;  // log((1 - p) / p) >= 0 of every column
+    int first_run = 0, max_runs = 1;
+};
+
+/// What the runs of a shot found.
+struct EnsembleCandidates {
+    std::vector<DescendedCandidate> words;           // different ones, in the order of the runs
+    std::vector<std::pair<Label, int64_t>> classes;  // of the words, with their votes
+    int runs_used = 0, converged_runs = 0, searches = 0;
+};
+
 /// Many short BP runs in the lanes of LaneBP, which may come from one shot or from several, votes
 /// among the words they find, OSD on a few of the runs that fail, and the free energy estimator.
 ///
@@ -84,6 +100,14 @@ class Ensemble {
     /// The words given to the estimator in the last decode().
     const std::vector<DescendedCandidate>& words() const;
 
+    /// The runs of shots with weights of their own, without the estimator. The table `weights` of
+    /// the constructor must hold factors here: run r works with the weights of the shot times row
+    /// r. The runs stop by the votes as in decode(). Uses the calling thread only. A shot with the
+    /// zero syndrome gets runs like any other.
+    std::vector<EnsembleCandidates> candidates(std::span<const WeightedShot> shots);
+    /// Another ensemble with one thread, which shares the tables. It may be used at the same time.
+    std::unique_ptr<Ensemble> sibling() const;
+
     int num_rows() const;
     int num_columns() const;
     int num_observables() const;
@@ -91,6 +115,7 @@ class Ensemble {
 
   private:
     struct Shared;
+    explicit Ensemble(std::shared_ptr<const Shared> shared);
     struct Run;
     struct Progress;
     class Searcher;
@@ -106,6 +131,7 @@ class Ensemble {
     std::unique_ptr<Worker> single_;
     std::vector<std::unique_ptr<Worker>> batch_;  // by thread
     int batch_lanes_ = 0;                         // of batch_
+    std::unique_ptr<Worker> weighted_;            // of candidates()
 };
 
 }  // namespace feed

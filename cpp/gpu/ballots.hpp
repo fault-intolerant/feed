@@ -639,6 +639,24 @@ void ballots_words(Ballots* b, int64_t count, const int64_t* shots, int64_t* sta
     start[count] = k;
 }
 
+/// Their classes in the order in which they were found, one shot after the other. Returns how many there are; without
+/// `label` nothing is written.
+int64_t ballots_classes(Ballots* b, int64_t count, const int64_t* shots, int64_t* start, uint64_t* label, int64_t* votes) {
+    int64_t k = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        const auto write = [&](uint64_t x, int64_t v) {
+            if (label) label[k] = x, votes[k] = v;
+            ++k;
+        };
+        if (label) start[i] = k;
+        if (b->state[shots[i]] == Ballots::AGREED) write(b->agreed[shots[i]].word.label, b->enough * b->converged_votes());
+        else
+            for (const Class& c : b->next(i, count, shots).classes) write(c.label, c.votes);
+    }
+    if (label) start[count] = k;
+    return k;
+}
+
 /// The words of these shots, in the order of ballots_words and then those of `lowered`, have moved.
 int64_t ballots_places(Ballots* b, int64_t count, const int64_t* shots, int64_t move, uint64_t* address, int32_t* length) {
     int64_t k = 0;

@@ -88,19 +88,38 @@ std::span<const int> MoveTables::moves_with(int c, int d) const {
 }
 
 GreedyDescent::GreedyDescent(const MoveTables& tables, const std::vector<Cost>& weights)
-    : tables_(&tables), weights_(&weights), word_((weights.size() + 63) / 64, 0) {
+    : tables_(&tables),
+      weights_(&weights),
+      lone_moves_(tables.moves_of_column.offset(tables.moves_of_column.size())),
+      num_lone_(weights.size()),
+      word_((weights.size() + 63) / 64, 0) {
+    weights_changed();
+}
+
+void GreedyDescent::weights_changed() {
+    const std::vector<Cost>& weights = *weights_;
     // with a negative weight the lowered word would depend on the words lowered before
     if (std::any_of(weights.begin(), weights.end(), [](Cost weight) { return weight < 0; }))
         throw std::invalid_argument("weights must not be negative");
-    std::vector<int> offsets{0}, lone;
-    for (int column = 0; column < static_cast<int>(weights.size()); ++column) {
-        flip(column);
-        for (int move : tables.moves_of_column[column])
-            if (gain(move) > 0) lone.push_back(move);
-        flip(column);
-        offsets.push_back(static_cast<int>(lone.size()));
+    // what is known about the last words holds for the old weights
+    for (int column : word_support_) word_[column >> 6] = 0;
+    word_support_.clear();
+    for (Remembered& slot : remembered_) slot.given.clear();
+    std::fill(num_lone_.begin(), num_lone_.end(), kUnknown);
+}
+
+std::span<const int> GreedyDescent::lone_moves(int column) {
+    int* const lone = lone_moves_.data() + tables_->moves_of_column.offset(column);
+    int& count = num_lone_[column];
+    if (count == kUnknown) {
+        count = 0;
+        for (int move : tables_->moves_of_column[column]) {
+            Cost total = 2 * (*weights_)[column];
+            for (int other : tables_->moves[move]) total -= (*weights_)[other];
+            if (total > 0) lone[count++] = move;
+        }
     }
-    lone_moves_ = SparseLines(std::move(offsets), std::move(lone));
+    return {lone, static_cast<size_t>(count)};
 }
 
 Cost GreedyDescent::gain(int move) const {
@@ -122,7 +141,7 @@ void GreedyDescent::push_positive(int move) {
 void GreedyDescent::push_raised(std::span<const int> changed) {
     for (int column : changed) {
         if (!in_word(column)) continue;
-        for (int move : lone_moves_[column]) push_positive(move);
+        for (int move : lone_moves(column)) push_positive(move);
         tables_->for_each_partner(column, word_.data(), [&](int, std::span<const int> moves) {
             for (int move : moves) push_positive(move);
         });
