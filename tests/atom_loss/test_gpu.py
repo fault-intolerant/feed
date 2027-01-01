@@ -3,21 +3,18 @@ kernels."""
 
 import gc
 import threading
-from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from feed.atom_loss import AtomLossFEED, CSSLossSimulator
+from feed import FreeEnergyConfig, _core
+from feed.atom_loss import AtomLossFEED, CSSLossSimulator, SearchConfig
 from feed.atom_loss.codes import color_code, rotated_surface
 from feed.atom_loss.gpu import server
 from feed.atom_loss.memory import ScheduledCode, UniformNoise, build_refreshed_memory
 from feed.atom_loss.mid_swap import build_mid_swap_memory
-from feed.candidate_generators.ensemble import EnsembleGenerator
 from feed.codes import BIVARIATE_BICYCLE_CODES
-
-TABLE = 256
 
 
 class CpuRuns:
@@ -27,7 +24,13 @@ class CpuRuns:
 
     def __init__(self, problem, config, factors):
         self.config = config
-        self.native = EnsembleGenerator(problem, replace(config, max_runs=TABLE))._native
+        self.native = _core.Ensemble(
+            problem.to_core(),
+            *(config.to_core(problem)[0], FreeEnergyConfig().to_core(), config.to_core(problem)[1]),
+            factors,
+            None,
+            np.full(len(factors), config.scaling, np.float32),
+        )
 
     def run(self, syndromes, weights, first_run):
         found = [
@@ -83,15 +86,15 @@ def stand_in(monkeypatch):
     return use
 
 
-@pytest.mark.parametrize("name", CASES)
-def test_the_server_changes_nothing(name, stand_in):
+@pytest.mark.parametrize("name, repeats", [*((name, 1) for name in CASES), ("bb72", 3)])
+def test_the_server_changes_nothing(name, repeats, stand_in):
     """The words come back complete and to the right search, however many threads ask."""
-    circuit = CASES[name]()
+    circuit, settings = CASES[name](), SearchConfig(repeats=repeats)
     data, _ = samples(circuit, 60)
-    expected = AtomLossFEED.from_circuit(circuit, threads=2).decode_batch(*data)
+    expected = AtomLossFEED.from_circuit(circuit, settings, threads=2).decode_batch(*data)
     stand_in(CpuRuns)
     for threads, shots in (1, 60), (6, 60), (3, 1):
-        decoder = AtomLossFEED.from_circuit(circuit, threads=threads, device="gpu")
+        decoder = AtomLossFEED.from_circuit(circuit, settings, threads=threads, device="gpu")
         for i in range(0, 60, shots):
             found = decoder.decode_batch(*(x[i : i + shots] for x in data))
             for field, value in vars(found).items():
@@ -136,15 +139,15 @@ def needs_gpu():
         pytest.skip(str(error))
 
 
-@pytest.mark.parametrize("name", CASES)
-def test_the_gpu_decides_like_the_cpu(name):
+@pytest.mark.parametrize("name, repeats", [*((name, 1) for name in CASES), ("bb72", 4)])
+def test_the_gpu_decides_like_the_cpu(name, repeats):
     """BP rounds in another way there, so a few shots differ. They do not depend on how many are
     decoded together."""
     needs_gpu()
-    circuit = CASES[name]()
+    circuit, settings = CASES[name](), SearchConfig(repeats=repeats)
     data, observables = samples(circuit, 1500)
-    cpu = AtomLossFEED.from_circuit(circuit, threads=4).decode_batch(*data)
-    decoder = AtomLossFEED.from_circuit(circuit, threads=48, device="gpu")
+    cpu = AtomLossFEED.from_circuit(circuit, settings, threads=4).decode_batch(*data)
+    decoder = AtomLossFEED.from_circuit(circuit, settings, threads=48, device="gpu")
     gpu = decoder.decode_batch(*data)
     wrong = [(x.observables != observables).any(axis=1) for x in (cpu, gpu)]
     assert (cpu.labels[:, 0] != gpu.labels[:, 0]).mean() < 0.02
@@ -152,7 +155,8 @@ def test_the_gpu_decides_like_the_cpu(name):
         abs(int(wrong[0].sum()) - int(wrong[1].sum()))
         <= 4 * max(1, (wrong[0] != wrong[1]).sum()) ** 0.5
     )
-    few = AtomLossFEED.from_circuit(circuit, device="gpu").decode_batch(*(x[:40] for x in data))
+    few = AtomLossFEED.from_circuit(circuit, settings, device="gpu")
+    few = few.decode_batch(*(x[:40] for x in data))
     for field in "labels", "scores", "checks", "sums":
         assert np.array_equal(getattr(few, field), getattr(gpu, field)[:40]), field
 

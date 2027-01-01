@@ -12,7 +12,7 @@ SectorCode sector_code(const LossGraph& g, const SparseLines& moves,
                        std::span<const float> factors) {
     const int first = second ? g.n_primary : 0, last = second ? g.n_cols : g.n_primary;
     const int row = second ? g.n_primary_checks : 0, end = second ? g.n_checks : g.n_primary_checks;
-    if (factors.size() != size_t(runs.table) * (last - first))
+    if (factors.size() != size_t(runs.rows) * (last - first))
         throw std::invalid_argument("expected one factor for each run and column");
     std::vector<int> offsets{0}, rows, move_offsets{0}, move_cols;
     for (int j = first; j < last; ++j) {

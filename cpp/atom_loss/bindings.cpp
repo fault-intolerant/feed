@@ -181,10 +181,10 @@ struct RunLoad {
 void bind_runs(py::module_& m) {
     py::class_<RunSettings>(m, "RunSettings")
         .def(py::init([](const SearchSettings& search, const EnsembleSettings& ensemble,
-                         int max_runs, double scaling) {
-                 return RunSettings{search, ensemble, 0, max_runs, scaling};
+                         int max_runs, double scaling, int table, int repeat_table) {
+                 return RunSettings{search, ensemble, max_runs, scaling, table, repeat_table};
              }),
-             "search"_a, "ensemble"_a, "max_runs"_a, "scaling"_a);
+             "search"_a, "ensemble"_a, "max_runs"_a, "scaling"_a, "table"_a, "repeat_table"_a);
 
     py::class_<RunLoad>(m, "RunLoad")
         .def_property_readonly("sector",
@@ -338,17 +338,18 @@ py::tuple decode_candidates(BatchDecoder& self, const Array<uint8_t>& syndrome,
 void bind_decoder(py::module_& m) {
     py::class_<JointSearchSettings>(m, "JointSearchSettings")
         .def(py::init([](int iterations, int block_size, double window, double lead,
-                         int first_searches, int sweeps, int beam, int free_words) {
+                         int first_searches, int sweeps, int beam, int free_words, int repeats) {
                  return JointSearchSettings{{iterations, block_size},
                                             window,
                                             lead,
                                             first_searches,
                                             sweeps,
                                             beam,
-                                            free_words};
+                                            free_words,
+                                            repeats};
              }),
              "iterations"_a, "block_size"_a, "window"_a, "lead"_a, "first_searches"_a, "sweeps"_a,
-             "beam"_a, "free_words"_a);
+             "beam"_a, "free_words"_a, "repeats"_a);
 
     py::class_<BatchDecoder>(m, "AtomLossDecoder")
         .def(py::init([](std::shared_ptr<LossGraphArrays> graph, const Array<int>& move_offsets,
@@ -361,9 +362,11 @@ void bind_decoder(py::module_& m) {
                      throw std::invalid_argument("expected the runs and factors of every sector");
                  std::vector<std::span<const float>> tables;
                  for (size_t s = 0; s < runs.size(); ++s) {
-                     if (factors[s].ndim() != 2 || factors[s].shape(0) < runs[s].most)
+                     RunSettings& r = runs[s];
+                     r.rows = r.table + (settings.repeats - 1) * r.repeat_table;
+                     if (std::min(r.table, r.repeat_table) < r.most || factors[s].ndim() != 2 ||
+                         factors[s].shape(0) != r.rows)
                          throw std::invalid_argument("expected factors for every run");
-                     runs[s].table = static_cast<int>(factors[s].shape(0));
                      tables.emplace_back(factors[s].data(), size_t(factors[s].size()));
                  }
                  return std::make_unique<BatchDecoder>(std::make_unique<JointDecoder>(

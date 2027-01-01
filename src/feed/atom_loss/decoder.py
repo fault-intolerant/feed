@@ -22,7 +22,8 @@ from .template import TemplateDEM
 Device = Literal["cpu", "gpu"]
 MAX_LABEL_BITS = 32
 MAX_CLASSES = 64  # returned for each shot
-TABLE = 256  # different BP runs
+TABLE = 256  # different BP runs of the first search of a shot
+REPEAT_TABLE = 32  # and of each repeat, or more if a search has more than 8
 # All 8 runs for every search, also if some converge before
 CANDIDATES = EnsembleConfig(
     max_runs=8, votes=8, agree_votes=8, lone_votes=8, votes_after_convergence=8
@@ -42,10 +43,11 @@ class DecodeResult:
 
     checks: how often the classes were compared by their effective energies, 0 for an easy shot,
     which was clear after the first searches. Such a shot has at most two classes, and their scores
-    compare the lowest configurations in the averaged DEM.
+    compare the lowest configurations in the averaged DEM. With repeats, all searches count.
 
     sums: for how many connected changes the entropy looked for larger ones that contain them. At
-    the limit of 500 some can be missing, and the weights of the classes can be too low.
+    the limit of 500 some can be missing, and the weights of the classes can be too low. With
+    repeats, this is the largest number of one search.
     """
 
     observables: BitArray
@@ -91,6 +93,15 @@ class SearchConfig:
     sweep that lowered the energy is not the last one. Any other one is, if there is no new word of
     the first sector to hold.
 
+    Repeats: with repeats = N, a shot that is not clear gets this whole search N times, each time
+    from the start and with other random factors of the BP runs. A class gets the largest weight
+    that a search found for it, and the class with the largest one wins. So more repeats never lower
+    the weight of a class. Time and memory grow with them. Repeat r has the factors of the seed
+    candidates.seed + r, so decoders with neighbouring seeds share searches. Each search sums over
+    other connected changes, and the same class can get slightly different weights. So a small lead
+    of the best class is less exact than without repeats. decode_candidates has no search and
+    ignores them.
+
     The BP for the averaged DEM sums exactly over the faults of up to `block_size` checks together
     where a lost atom joins them, at most 8. In the energies, the loss times are summed by BP
     between the atoms that depend on each other. This is exact if these atoms form no loop.
@@ -105,9 +116,10 @@ class SearchConfig:
     free_words: int = 4
     iterations: int = 4
     block_size: int = 6
+    repeats: int = 1
 
     def __post_init__(self) -> None:
-        counts = self.first_searches, self.sweeps, self.beam, self.iterations
+        counts = self.first_searches, self.sweeps, self.beam, self.iterations, self.repeats
         if min(*counts, self.block_size) < 1 or self.free_words < 0:
             raise ValueError("a count is too small")
         if not (0 < self.window <= 1000 and 0 < self.lead <= 1000):
@@ -130,13 +142,24 @@ class SearchConfig:
             sweeps=self.sweeps,
             beam=self.beam,
             free_words=self.free_words,
+            repeats=self.repeats,
         )
 
 
-def _factors(problem: DecodingProblem, config: EnsembleConfig) -> NDArray[np.float32]:
-    """The random factors of the weights in one sector, for each run of the table."""
+def _factors(problem: DecodingProblem, config: EnsembleConfig, repeats: int) -> NDArray[np.float32]:
+    """The random factors of the weights in one sector, for each run of the table. Every repeat has
+    runs of its own, with the next seed."""
     unit = problem.with_priors(1 / (1 + np.e))  # all weights are 1
-    return replace(config, max_runs=TABLE).tables(unit)[0]
+    parts = [replace(config, max_runs=TABLE).tables(unit)[0]]
+    for r in range(1, repeats):
+        seed = (config.seed + r) % 2**31  # the largest seed is 2**31 - 1
+        again = replace(config, max_runs=_repeat_table(config), seed=seed)
+        parts.append(again.tables(unit)[0])
+    return np.concatenate(parts)
+
+
+def _repeat_table(config: EnsembleConfig) -> int:
+    return min(TABLE, max(REPEAT_TABLE, 4 * config.max_runs))
 
 
 class AtomLossFEED:
@@ -193,7 +216,7 @@ class AtomLossFEED:
                 raise ValueError("expected one label for each column of the second sector")
             labels.append(np.asarray(second_labels, np.int64))
         runs = settings.candidates
-        factors = [_factors(p, runs) for p in problems]
+        factors = [_factors(p, runs, settings.repeats) for p in problems]
         sizes, columns, shift = [], [], 0
         for p in problems:
             sizes.append(np.diff(p.dem_stabilizers.indptr))
@@ -206,7 +229,10 @@ class AtomLossFEED:
             column_labels=np.concatenate(labels).astype(np.uint32),
             settings=settings.to_core(),
             runs=[
-                _core.RunSettings(*runs.to_core(p), runs.max_runs, runs.scaling) for p in problems
+                _core.RunSettings(
+                    *runs.to_core(p), runs.max_runs, runs.scaling, TABLE, _repeat_table(runs)
+                )
+                for p in problems
             ],
             factors=factors,
         )

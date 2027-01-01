@@ -225,7 +225,13 @@ class LossGraph:
 
 class RunSettings:
     def __init__(
-        self, search: SearchSettings, ensemble: EnsembleSettings, max_runs: int, scaling: float
+        self,
+        search: SearchSettings,
+        ensemble: EnsembleSettings,
+        max_runs: int,
+        scaling: float,
+        table: int,
+        repeat_table: int,
     ) -> None: ...
 
 class RunLoad:
@@ -265,6 +271,7 @@ class JointSearchSettings:
         sweeps: int,
         beam: int,
         free_words: int,
+        repeats: int,
     ) -> None: ...
 
 class AtomLossDecoder:

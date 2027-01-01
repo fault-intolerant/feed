@@ -29,9 +29,9 @@ Ensemble ensemble(const SparseLines& columns, int num_checks, const SparseLines&
     }
     const Problem problem{num_checks, columns, SparseLines(std::move(offsets), std::move(entries)),
                           moves, std::vector<double>(columns.size(), 0.1)};
-    const std::vector<float> scalings(s.table, static_cast<float>(s.scaling));
+    const std::vector<float> scalings(s.rows, static_cast<float>(s.scaling));
     return {problem, s.search, FreeEnergySettings{},     s.ensemble,
-            s.table, factors,  std::span<const float>(), scalings};
+            s.rows,  factors,  std::span<const float>(), scalings};
 }
 
 }  // namespace
@@ -44,6 +44,7 @@ SectorCode::SectorCode(SparseLines all_columns, int checks, SparseLines all_move
       num_checks(checks),
       most_runs(settings.most),
       table(settings.table),
+      repeat_table(settings.repeat_table),
       moves(std::move(all_moves), columns.size()),
       runs(ensemble(columns, num_checks, moves.moves, labels, settings, factors)) {}
 

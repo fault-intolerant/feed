@@ -8,7 +8,7 @@ from .energy import energy
 from .free_energy import ClassEstimate, FreeEnergyEstimate, FreeEnergyEstimator
 from .problem import DecodingProblem
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = [
     "CandidateGenerator",
     "CandidatePool",

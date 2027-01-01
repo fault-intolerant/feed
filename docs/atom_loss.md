@@ -52,6 +52,33 @@ circuit.append("DETECTOR", measurements)
 - **The result of a lost atom** is recorded as 0 (`lost_results="zero"`). A random bit in its place hides what the other results tell and gives more logical errors.
 - **Wrong loss flags:** set `false_positive` and `false_negative` of the circuit, the probabilities of a flag for an atom that is there and of no flag for a lost one. Then an atom without a flag can be lost too, and the decoder includes this.
 
+## Repeated searches
+
+The BP runs of a search have random factors, so another search can find a class that the first one missed. With `repeats`, the decoder searches several times. For the `circuit` of the [quick start](#quick-start):
+
+```python
+from feed.atom_loss import SearchConfig
+
+decoder = AtomLossFEED.from_circuit(circuit, SearchConfig(repeats=16), threads=8)
+```
+
+An easy shot is decoded as before. Every other one is searched 16 times from the start, each time with other random factors. A class gets the largest weight that a search found for it, and the class with the largest one wins.
+
+Use it on large codes at high loss, where one search often misses the right class. On smaller codes one search is mostly enough. Logical errors, each row on the same shots:
+
+| Code | p | Shots | `repeats=1` | `repeats=4` | `repeats=16` |
+|---|---|---|---|---|---|
+| [[288,12,18]] | 0.9% | 1,500 | 20 | 9 | 7 |
+| Gross code | 0.6% | 20,000 | 20 | | 20 |
+| Surface code, d = 5 | 0.8% | 20,000 | 507 | | 506 |
+| Color code, d = 5 | 0.6% | 20,000 | 1,263 | | 1,271 |
+
+All are Z memories with loss and Pauli errors in equal parts. The surface code is `build_mid_swap_memory(5, 15, p, 0.5)`, with 15 rounds. The others are `build_refreshed_memory(code, 12, UniformNoise(p), basis="Z", period=4)`, with 12 rounds and new atoms every fourth round. The step from 9 to 7 errors is too small to tell 16 repeats from 4.
+
+- **Time and memory.** A shot that is not easy takes about `repeats` times as long. Memory grows too, by about 14 MB for each further search on the [[288,12,18]] circuit.
+- **Small leads are less exact.** Every search sums over other connected changes, so the same class can get slightly different weights. Typically these differ by less than 0.01, in rare shots by up to about 1. This matters only if the best two classes are that close.
+- **Seeds.** Repeat r has the factors of the seed `candidates.seed + r`. So with `repeats` above 1, decoders with neighbouring seeds are not independent.
+
 ## Candidates from another decoder
 
 `decode_candidates` leaves out the search. It decodes one shot, and starts from the configurations that you give it. This example goes on with the `decoder` and the `shots` of the [quick start](#quick-start):
@@ -95,7 +122,7 @@ Algorithm 1 of the paper starts from given candidates. The first four steps belo
 | Entropy | For each class the sum over the connected changes of its lowest minimum and their combinations. A connected change keeps the syndrome and the class, and its faults are linked, mostly by common detectors | `sum_up` in `joint_search`, `connected_parts` |
 | Decision | The class of lowest free energy | `joint_search` |
 
-Every sweep repeats the steps from the search on. The search ends after a sweep that found no lower energy, if one class then leads clearly or no new configuration is left to hold fixed.
+Every sweep repeats the steps from the search on. The search ends after a sweep that found no lower energy, if one class then leads clearly or no new configuration is left to hold fixed. With `repeats`, all steps from the first one on are repeated, and the decision takes the largest weight of each class.
 
 ## Settings
 
@@ -112,8 +139,9 @@ All codes and noise models of the paper use the same settings, the defaults of `
 | `beam` | 6 | Configurations of each sector that a sweep holds fixed, and minima near which it searches |
 | `free_words` | 4 | Configurations of the second sector that the first sweep adds, from a search without the first one |
 | `window` | 36 | Configurations and classes further above the best one are dropped |
+| `repeats` | 1 | How often a shot that is not easy is searched ([repeated searches](#repeated-searches)) |
 
-Two limits are fixed in the code. The entropy takes only connected changes that raise the energy by less than 6.5. Larger ones are built from smaller ones, for at most 500 changes in one shot. If `result.sums` is 500, some can be missing.
+Two limits are fixed in the code. The entropy takes only connected changes that raise the energy by less than 6.5. Larger ones are built from smaller ones, for at most 500 changes in each search of a shot. If `result.sums` is 500, some can be missing.
 
 ## Approximations
 

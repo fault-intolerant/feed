@@ -1589,8 +1589,8 @@ extern "C" __global__ void __launch_bounds__(NT) explore(const Valleys a) {
     __syncthreads();
     u64 sum = 0;
     for (int i = thread; i < h.size; i += NT) {
-        const i64 above = cost[i] - h.minimum;
-        if (above <= a.collect_window) sum += weight_of(p, above);
+        const i64 above = cost[i] - h.minimum;  // negative only if the exploration failed: such a state has no weight
+        if (above >= 0 && above <= a.collect_window) sum += weight_of(p, above);
     }
     atomicAdd(&s.sum, sum);
     __syncthreads();
@@ -2326,8 +2326,8 @@ __device__ u64 search(int warp, int lane, const Valleys& a, Crew& s, Room& room,
     __syncthreads();
     u64 sum = 0;
     for (int i = thread; i < h.size; i += threads) {
-        const i64 above = room.cost[i] - h.minimum;
-        if (above <= a.collect_window) sum += weight_of(p, above);
+        const i64 above = room.cost[i] - h.minimum;  // as in explore
+        if (above >= 0 && above <= a.collect_window) sum += weight_of(p, above);
     }
     for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(FULL, sum, o);
     if (lane == 0) atomicAdd(&s.sum, sum);

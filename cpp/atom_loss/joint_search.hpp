@@ -31,6 +31,9 @@ struct JointSearchSettings {
     /// A sweep that lowered the energy is not the last one. Any other one is, if there is no new
     /// word of the first sector to hold.
     int sweeps, beam, free_words;
+    /// Every shot that is not clear is searched so many times, each time from the start and with
+    /// other runs of the table. A class keeps the largest weight that a search found for it.
+    int repeats;
 };
 
 /// Search over the words of both sectors. All words are compared by their joint energy. The result
@@ -48,9 +51,12 @@ class JointSearch {
         /// Best first. For a shot that is clear after the first searches these are the best two of
         /// them.
         std::vector<ClassScore> classes;
-        int checks =
-            0;         // how often the classes were compared by their energies, 0 for a clear shot
-        int sums = 0;  // for how many changes it made sums, at most 500, see scores
+        /// How often the classes were compared by their energies, in all searches together. 0 for a
+        /// clear shot.
+        int checks = 0;
+        /// For how many changes a search made sums, the most of all searches. At most 500, see
+        /// scores.
+        int sums = 0;
     };
     /// What the runs of the ensemble find for a channel
     struct Answer {
@@ -63,10 +69,10 @@ class JointSearch {
     JointSearch(Team& team, JointShot& shot, const SectorCode& first, const SectorCode* second,
                 const JointSearchSettings& settings, RunSource* runs);
     /// The first search for each shot. The runs of all shots are made together, the results do not
-    /// depend on that.
-    std::vector<Answer> begin(std::span<const Shot> shots);
-    /// The rest, also by another JointSearch. at_once: begin() was called last for this shot alone,
-    /// by this object.
+    /// depend on that. repeat: the number of the search of these shots, which decides its runs.
+    std::vector<Answer> begin(std::span<const Shot> shots, int repeat = 0);
+    /// The rest and the repeats, also by another JointSearch. at_once: begin() was called last for
+    /// this shot alone, by this object.
     Result finish(const Shot& shot, Answer first, bool at_once);
     /// The classes of these words of both sectors, without a search. All of them must have the
     /// syndrome of the shot. Every word descends to a minimum, however high it is.
@@ -98,7 +104,7 @@ class JointSearch {
 
     // The shot, and what the first searches tell
     const uint8_t* syndrome_ = nullptr;
-    int searches_ = 0, next_run_ = 0;
+    int searches_ = 0, repeat_ = 0, next_run_ = 0;
     std::map<uint32_t, int64_t> votes_;  // of the runs, for the classes
     int64_t all_votes_ = 0;
 
@@ -137,7 +143,8 @@ class JointSearch {
                                          int per_class);
     bool ends(int searches, double lead, uint32_t first) const;
     // first, now: what the first search gave. ready: whether shot_ still has the inference before
-    // it. Otherwise it is repeated if this search was not enough.
+    // it. Otherwise it is repeated if this search was not enough. The scores are ln of the weights
+    // relative to the configuration without faults, or to the best class of a clear shot.
     std::vector<ClassScore> classes(const Shot& shot, Answer first, bool ready);
     std::pair<Words, std::vector<ClassScore>> search_first(const Shot& shot, Answer now,
                                                            bool ready);
@@ -158,7 +165,7 @@ class JointSearch {
     void add_free_words(Words& beam);
     void sum_up(int member, Minima& c, std::span<const char> marked);
     JointValleys& valleys(int member) { return members_[member]->valleys; }
-    std::vector<ClassScore> scores();
+    std::vector<ClassScore> scores();  // as classes()
 };
 
 }  // namespace feed::atom_loss

@@ -36,6 +36,11 @@ void flip(Proposer::Found& found, std::span<const int> columns, std::span<const 
         for (auto& c : found.classes) c.first ^= labels[j];
 }
 
+// classes: the best one first
+void relative_to_best(std::vector<JointSearch::ClassScore>& classes) {
+    for (const double best = classes[0].score; auto& c : classes) c.score -= best;
+}
+
 }  // namespace
 
 JointSearch::JointSearch(Team& team, JointShot& shot, const SectorCode& first,
@@ -91,7 +96,7 @@ std::vector<JointSearch::Answer> JointSearch::ask(int sector, std::vector<Channe
         out[i].flips = std::move(channels[i].flips);
         syndromes.push_back(
             syndrome_after(shots.empty() ? syndrome_ : shots[i].syndrome, sector, out[i].flips));
-        searches.push_back(codes_[sector]->search(syndromes[i], out[i].weights->columns,
+        searches.push_back(codes_[sector]->search(syndromes[i], out[i].weights->columns, repeat_,
                                                   shots.empty() ? next_run_ : 0));
         if (shots.empty()) next_run_ += codes_[sector]->most_runs;
     }
@@ -146,7 +151,9 @@ std::pair<JointSearch::Words, std::vector<JointSearch::ClassScore>> JointSearch:
         flips = std::move(now.flips);
         found.push_back(std::move(now.found));
         words = words_of(0, 0, *now.weights, flips, found, kFreeClasses, 1);
-        if (ends(searches_, words.size() > 1 ? words[1].cost - words[0].cost : kInfinity,
+        // A repeat belongs to a shot that is not clear.
+        if (!repeat_ &&
+            ends(searches_, words.size() > 1 ? words[1].cost - words[0].cost : kInfinity,
                  words[0].label))
             for (const auto& w : std::span(words).first(std::min<size_t>(2, words.size())))
                 classes.push_back({w.label, words[0].cost - w.cost});
@@ -572,11 +579,11 @@ std::vector<JointSearch::ClassScore> JointSearch::scores() {
         for (const auto& v : c->found) keep(v);
     }
     std::ranges::stable_sort(out, std::greater<>{}, &ClassScore::score);
-    for (const double best = out[0].score; auto& c : out) c.score -= best;
     return out;
 }
 
-std::vector<JointSearch::Answer> JointSearch::begin(std::span<const Shot> shots) {
+std::vector<JointSearch::Answer> JointSearch::begin(std::span<const Shot> shots, int repeat) {
+    repeat_ = repeat;
     // The first search is enough for most shots, so the others repeat their inference, and it is
     // not kept.
     const bool alone = shots.size() == 1;
@@ -590,8 +597,26 @@ std::vector<JointSearch::Answer> JointSearch::begin(std::span<const Shot> shots)
 }
 
 JointSearch::Result JointSearch::finish(const Shot& shot, Answer first, bool at_once) {
-    auto found = classes(shot, std::move(first), at_once);
-    return {std::move(found), checks_, sums_};
+    repeat_ = 0;
+    Result out{classes(shot, std::move(first), at_once), checks_, sums_};
+    if (checks_ && cfg_.repeats > 1) {
+        std::map<uint32_t, double> largest;
+        for (const auto& [label, score] : out.classes) largest[label] = score;
+        for (int r = 1; r < cfg_.repeats; ++r) {
+            auto again = std::move(begin({&shot, 1}, r)[0]);
+            for (const auto& [label, score] : classes(shot, std::move(again), true)) {
+                const auto [it, added] = largest.try_emplace(label, score);
+                if (!added) it->second = std::max(it->second, score);
+            }
+            out.checks += checks_;
+            out.sums = std::max(out.sums, sums_);
+        }
+        out.classes.clear();
+        for (const auto& [label, score] : largest) out.classes.push_back({label, score});
+        std::ranges::stable_sort(out.classes, std::greater<>{}, &ClassScore::score);
+    }
+    relative_to_best(out.classes);
+    return out;
 }
 
 JointSearch::Result JointSearch::compare(const Shot& shot, const SparseLines& words) {
@@ -609,6 +634,7 @@ JointSearch::Result JointSearch::compare(const Shot& shot, const SparseLines& wo
     recombine();
     checks_ = 1;
     auto found = scores();
+    relative_to_best(found);
     return {std::move(found), checks_, sums_};
 }
 
@@ -640,7 +666,7 @@ std::vector<JointSearch::ClassScore> JointSearch::classes(const Shot& shot, Answ
         recombine();
         out = scores();
         ++checks_;
-        const double lead = out.size() > 1 ? -out[1].score : kInfinity;
+        const double lead = out.size() > 1 ? out[0].score - out[1].score : kInfinity;
         beam = next_beam(0);
         if (lowest_ <= before - kMinGain) continue;
         if (beam.empty() || ends(searches_ + 2 * checks_, lead, out[0].label)) break;

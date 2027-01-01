@@ -273,7 +273,10 @@ def test_a_sector_without_stabilizers():
 
 
 def test_settings_are_checked():
-    small = {"beam": 0}, {"sweeps": 0}, {"free_words": -1}, {"window": 0}, {"lead": 0}
+    small = (
+        *({name: 0} for name in ("beam", "sweeps", "repeats", "window", "lead")),
+        {"free_words": -1},
+    )
     many, memory = (
         {"candidates": EnsembleConfig(max_runs=257)},
         {"candidates": EnsembleConfig.hybrid()},

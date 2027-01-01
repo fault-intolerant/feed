@@ -15,16 +15,18 @@ namespace feed::atom_loss {
 struct RunSettings {
     SearchSettings search;
     EnsembleSettings ensemble;
-    int table;       // different runs
-    int most;        // for one syndrome and channel
-    double scaling;  // of the messages
+    int most;          // for one syndrome and channel
+    double scaling;    // of the messages
+    int table;         // different runs of the first search of a shot
+    int repeat_table;  // and of each repeat, which are behind them in the table
+    int rows = 0;      // of the whole table
 };
 
 /// The columns of one CSS sector, its DEM stabilizers of low weight, and the class of each column.
 struct SectorCode {
     SparseLines columns;
     std::vector<uint32_t> labels;
-    int num_checks, most_runs, table;
+    int num_checks, most_runs, table, repeat_table;
     MoveTables moves;
     Ensemble runs;  // its siblings make the runs
 
@@ -32,10 +34,13 @@ struct SectorCode {
     SectorCode(SparseLines columns, int num_checks, SparseLines moves, std::vector<uint32_t> labels,
                const RunSettings& settings, std::span<const float> factors);
     uint32_t label(std::span<const int> support) const;
-    /// A search with the runs of the table from first_run on. Borrows both.
+    /// A search with the runs from `run` on of those of this repeat, 0 for the first search of a
+    /// shot. Borrows both.
     WeightedShot search(std::span<const uint8_t> syndrome, std::span<const float> weights,
-                        int first_run) const {
-        return {syndrome, weights, first_run % (table - most_runs + 1), most_runs};
+                        int repeat, int run) const {
+        const int first = repeat ? table + (repeat - 1) * repeat_table : 0;
+        const int runs_here = repeat ? repeat_table : table;
+        return {syndrome, weights, first + run % (runs_here - most_runs + 1), most_runs};
     }
 };
 
