@@ -1,6 +1,7 @@
 # FEED
 
-[![arXiv](https://img.shields.io/badge/arXiv-2612.35012-b31b1b.svg)](https://arxiv.org/abs/2612.35012)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.35012-b31b1b.svg)](https://arxiv.org/abs/2612.35012 "FEED")
+[![arXiv](https://img.shields.io/badge/arXiv-2612.50799-b31b1b.svg)](https://arxiv.org/abs/2612.50799 "AtomLossFEED: decoding atom loss")
 
 **The free energy estimator for decoding (FEED), for quantum error correction.** Different sets of faults can explain the same detector syndrome and flip different logical observables. FEED takes such candidates from another decoder, estimates the free energy of each logical class, and chooses the class with the lowest. The package has FEED, three candidate generators (perturbed BP, Relay-BP and a hybrid with OSD), and versions for CPU and GPU.
 
