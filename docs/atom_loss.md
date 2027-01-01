@@ -2,7 +2,7 @@
 
 `feed.atom_loss` decodes CSS codes on neutral atoms that can be lost during the circuit. A loss is noticed only when the atom is read out. So the decoder knows which atoms were lost, but not when, and every gate on an atom after its loss did nothing. For each configuration of faults, `AtomLossFEED` sums over all possible loss times. This gives an effective energy, and with it the class of lowest free energy is found as in FEED. A class is the set of all configurations with the measured syndrome that flip the same logical observables.
 
-It accompanies the paper *AtomLossFEED: decoding delayed erasures with an effective energy* by M. He, Y. Gu and C. Xu (2026). The data of the paper are on Zenodo: https://doi.org/10.5281/zenodo.25834416.
+It accompanies the paper *AtomLossFEED: decoding delayed erasures with an effective energy* by M. He, Y. Gu and C. Xu, [arXiv:2612.50799](https://arxiv.org/abs/2612.50799) (2026). The data of the paper are on Zenodo: https://doi.org/10.5281/zenodo.25834416.
 
 ## Quick start
 

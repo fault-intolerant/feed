@@ -139,6 +139,6 @@ M. He, Y. Gu and C. Xu, *FEED: free energy estimator for decoding qLDPC codes un
 
 The data and scripts of the paper are on Zenodo: https://doi.org/10.5281/zenodo.25441305.
 
-For `feed.atom_loss`, please also cite M. He, Y. Gu and C. Xu, *AtomLossFEED: decoding delayed erasures with an effective energy* (2026). Its data and scripts are at https://doi.org/10.5281/zenodo.25834416.
+For `feed.atom_loss`, please also cite M. He, Y. Gu and C. Xu, *AtomLossFEED: decoding delayed erasures with an effective energy*, [arXiv:2612.50799](https://arxiv.org/abs/2612.50799) (2026). Its data and scripts are at https://doi.org/10.5281/zenodo.25834416.
 
 [MIT license](LICENSE) · [Example with all three generators](examples/candidate_generators.py) · [Development notes](docs/development.md)
